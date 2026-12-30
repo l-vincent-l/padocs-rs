@@ -6,14 +6,17 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use yrs::{Doc, merge_updates_v1};
+use yrs::{
+    Doc, ReadTxn, StateVector, Transact, Update, merge_updates_v1,
+    sync::{Message as YMessage, SyncMessage},
+    updates::{decoder::Decode, encoder::Encode},
+};
 
 use crate::{
     db::{Db, now_iso},
     domain::{
         content::{
-            Block, apply_blocks_to_doc, blocks_is_empty, blocks_to_excerpt, blocks_to_plain_text,
-            read_blocks,
+            Block, blocks_is_empty, blocks_to_excerpt, blocks_to_plain_text, read_blocks,
         },
         documents::{access_rights, save_excerpt_and_auto_title},
         history::{append_update, compact, count_uncompacted, load_doc, now_dated_title},
@@ -28,28 +31,12 @@ pub struct PresencePeer {
     pub user_id: String,
     pub label: String,
     pub color: String,
-    pub block_id: Option<String>,
     pub public: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerMessage {
-    Init {
-        blocks: Vec<Block>,
-        editable: bool,
-        title: Option<String>,
-        updated_at: String,
-        peers: Vec<PresencePeer>,
-        empty: bool,
-    },
-    Sync {
-        blocks: Vec<Block>,
-        sender_id: String,
-        updated_at: String,
-        title: Option<String>,
-        empty: bool,
-    },
+pub enum ControlMessage {
     TitleChanged {
         title: Option<String>,
         updated_at: String,
@@ -63,12 +50,15 @@ pub enum ServerMessage {
     Revoked,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientMessage {
-    Update { blocks: Vec<Block> },
-    Cursor { block_id: Option<String> },
-    Ping,
+/// Broadcast events inside a document room (binary Yjs frames + lightweight JSON control frames).
+#[derive(Debug, Clone)]
+pub enum RoomBroadcast {
+    /// Standard binary `y-protocols/sync` Update frame (sender_id skipped by receiver).
+    YjsUpdate { sender_id: String, payload: Vec<u8> },
+    /// Standard binary `y-protocols/awareness` frame (never sent to public readers).
+    Awareness { sender_id: String, payload: Vec<u8> },
+    /// Lightweight JSON control message.
+    Control(ControlMessage),
 }
 
 struct RoomInner {
@@ -86,11 +76,11 @@ struct RoomInner {
 pub struct DocRoom {
     pub document_id: String,
     inner: Mutex<RoomInner>,
-    tx: broadcast::Sender<ServerMessage>,
+    tx: broadcast::Sender<RoomBroadcast>,
 }
 
 impl DocRoom {
-    pub fn subscribe(&self) -> broadcast::Receiver<ServerMessage> {
+    pub fn subscribe(&self) -> broadcast::Receiver<RoomBroadcast> {
         self.tx.subscribe()
     }
 
@@ -100,47 +90,39 @@ impl DocRoom {
         user_id: String,
         label: String,
         public: bool,
-    ) -> ServerMessage {
+    ) -> ControlMessage {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let color = peer_color(&user_id);
-        let peer = PresencePeer {
-            client_id: client_id.clone(),
-            user_id: user_id.clone(),
-            label,
-            color,
-            block_id: None,
-            public,
-        };
-        inner.peers.insert(client_id, peer);
-        let blocks = read_blocks(&inner.doc);
-        let empty = blocks_is_empty(&blocks);
-        let editable = !public
-            && inner
-                .roles
-                .get(&user_id)
-                .is_some_and(|r| r.can(Action::Write));
-        let peers = visible_peers(&inner.peers, public);
-        let init = ServerMessage::Init {
-            blocks,
-            editable,
-            title: inner.title.clone(),
-            updated_at: inner.updated_at.clone(),
-            peers: peers.clone(),
-            empty,
-        };
-        let _ = self.tx.send(ServerMessage::Presence {
-            peers: visible_peers(&inner.peers, false),
-        });
-        init
+        inner.peers.insert(
+            client_id,
+            PresencePeer {
+                client_id: String::new(),
+                user_id,
+                label,
+                color,
+                public,
+            },
+        );
+        let peers = visible_peers(&inner.peers, false);
+        let _ = self
+            .tx
+            .send(RoomBroadcast::Control(ControlMessage::Presence {
+                peers: peers.clone(),
+            }));
+        ControlMessage::Presence {
+            peers: visible_peers(&inner.peers, public),
+        }
     }
 
     pub fn leave(&self, client_id: &str) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.peers.remove(client_id);
         let remaining = inner.peers.len();
-        let _ = self.tx.send(ServerMessage::Presence {
-            peers: visible_peers(&inner.peers, false),
-        });
+        let _ = self
+            .tx
+            .send(RoomBroadcast::Control(ControlMessage::Presence {
+                peers: visible_peers(&inner.peers, false),
+            }));
         remaining
     }
 
@@ -155,42 +137,80 @@ impl DocRoom {
             .is_some_and(|r| r.can(Action::Write))
     }
 
-    pub fn apply_client_blocks(
+    /// Processes an incoming binary `y-protocols` message from `client_id`.
+    /// Returns any direct binary reply frames to send back to this socket.
+    pub fn handle_yjs_binary(
         &self,
-        sender_id: &str,
-        blocks: Vec<Block>,
+        client_id: &str,
+        user_id: &str,
+        public: bool,
         locale: &str,
-    ) -> Option<Vec<Block>> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let update = apply_blocks_to_doc(&inner.doc, &blocks)?;
-        let now = now_iso();
-        if inner.pending_started_at.is_none() {
-            inner.pending_started_at = Some(now.clone());
-        }
-        inner.pending_updates.push(update);
-        inner.updated_at = now.clone();
-        inner.locale = locale.to_string();
+        bytes: &[u8],
+    ) -> Vec<Vec<u8>> {
+        let Ok(msg) = YMessage::decode_v1(bytes) else {
+            return Vec::new();
+        };
 
-        let canonical = read_blocks(&inner.doc);
-        let empty = blocks_is_empty(&canonical);
-        let _ = self.tx.send(ServerMessage::Sync {
-            blocks: canonical.clone(),
-            sender_id: sender_id.to_string(),
-            updated_at: now,
-            title: inner.title.clone(),
-            empty,
-        });
-        Some(canonical)
+        match msg {
+            YMessage::Sync(SyncMessage::SyncStep1(client_sv)) => {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let txn = inner.doc.transact();
+                let diff = txn.encode_state_as_update_v1(&client_sv);
+                let server_sv = txn.state_vector();
+                let step2 = YMessage::Sync(SyncMessage::SyncStep2(diff)).encode_v1();
+                let step1 = YMessage::Sync(SyncMessage::SyncStep1(server_sv)).encode_v1();
+                vec![step2, step1]
+            }
+            YMessage::Sync(SyncMessage::SyncStep2(update_bytes))
+            | YMessage::Sync(SyncMessage::Update(update_bytes)) => {
+                if !self.can_write(user_id, public) {
+                    return Vec::new();
+                }
+                if update_bytes.is_empty() {
+                    return Vec::new();
+                }
+                let Ok(decoded) = Update::decode_v1(&update_bytes) else {
+                    return Vec::new();
+                };
+                {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut txn = inner.doc.transact_mut();
+                    let _ = txn.apply_update(decoded);
+                    drop(txn);
+
+                    let now = now_iso();
+                    if inner.pending_started_at.is_none() {
+                        inner.pending_started_at = Some(now.clone());
+                    }
+                    inner.pending_updates.push(update_bytes.clone());
+                    inner.updated_at = now;
+                    inner.locale = locale.to_string();
+                }
+                let broadcast_payload = YMessage::Sync(SyncMessage::Update(update_bytes)).encode_v1();
+                let _ = self.tx.send(RoomBroadcast::YjsUpdate {
+                    sender_id: client_id.to_string(),
+                    payload: broadcast_payload,
+                });
+                Vec::new()
+            }
+            YMessage::Awareness(_) => {
+                if !public {
+                    let _ = self.tx.send(RoomBroadcast::Awareness {
+                        sender_id: client_id.to_string(),
+                        payload: bytes.to_vec(),
+                    });
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
 
-    pub fn update_cursor(&self, client_id: &str, block_id: Option<String>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(peer) = inner.peers.get_mut(client_id) {
-            peer.block_id = block_id;
-            let _ = self.tx.send(ServerMessage::Presence {
-                peers: visible_peers(&inner.peers, false),
-            });
-        }
+    /// Initial server SyncStep1 frame to kick off sync upon connect.
+    pub fn encode_sync_step1(&self) -> Vec<u8> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let sv = inner.doc.transact().state_vector();
+        YMessage::Sync(SyncMessage::SyncStep1(sv)).encode_v1()
     }
 
     pub fn flush(&self, db: &Db) {
@@ -210,7 +230,8 @@ impl DocRoom {
         let merged = if slices.len() == 1 {
             pending[0].clone()
         } else {
-            merge_updates_v1(&slices).unwrap_or_else(|_| pending.last().cloned().unwrap_or_default())
+            merge_updates_v1(&slices)
+                .unwrap_or_else(|_| pending.last().cloned().unwrap_or_default())
         };
 
         let ended_at = now_iso();
@@ -221,18 +242,26 @@ impl DocRoom {
         let excerpt = blocks_to_excerpt(&blocks);
         let plain = blocks_to_plain_text(&blocks);
         let dated = now_dated_title(&locale);
-        if let Ok(Some((title, updated_at))) =
-            save_excerpt_and_auto_title(db, &self.document_id, excerpt.as_deref(), &plain, &ended_at, &dated)
-        {
+        if let Ok(Some((title, updated_at))) = save_excerpt_and_auto_title(
+            db,
+            &self.document_id,
+            excerpt.as_deref(),
+            &plain,
+            &ended_at,
+            &dated,
+        ) {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.title != title {
-                inner.title = title.clone();
-                let _ = self.tx.send(ServerMessage::TitleChanged {
-                    title,
-                    updated_at: updated_at.clone(),
-                });
+            let title_changed = inner.title != title;
+            inner.title = title.clone();
+            inner.updated_at = updated_at.clone();
+            if title_changed {
+                let _ = self
+                    .tx
+                    .send(RoomBroadcast::Control(ControlMessage::TitleChanged {
+                        title,
+                        updated_at,
+                    }));
             }
-            inner.updated_at = updated_at;
         }
 
         if let Ok(count) = count_uncompacted(db, &self.document_id)
@@ -257,19 +286,16 @@ impl DocRoom {
     }
 
     #[allow(dead_code)]
-    pub fn peer_emails(&self) -> Vec<String> {
+    pub fn current_state_v1(&self) -> Vec<u8> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = std::collections::HashSet::new();
         inner
-            .peers
-            .values()
-            .filter(|p| !p.public && seen.insert(p.user_id.clone()))
-            .map(|p| p.label.clone())
-            .collect()
+            .doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default())
     }
 }
 
-/// Global registry of active document rooms (one actor-like room per open document).
+/// Global registry of active document rooms (one room per open document).
 #[derive(Clone)]
 pub struct CollabHub {
     rooms: Arc<Mutex<HashMap<String, Arc<DocRoom>>>>,
@@ -302,7 +328,7 @@ impl CollabHub {
             .ok()?
         };
 
-        let (tx, _) = broadcast::channel(128);
+        let (tx, _) = broadcast::channel(256);
         let room = Arc::new(DocRoom {
             document_id: document_id.to_string(),
             inner: Mutex::new(RoomInner {
@@ -339,7 +365,12 @@ impl CollabHub {
             let mut inner = room.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.title = title.clone();
             inner.updated_at = updated_at.clone();
-            let _ = room.tx.send(ServerMessage::TitleChanged { title, updated_at });
+            let _ = room
+                .tx
+                .send(RoomBroadcast::Control(ControlMessage::TitleChanged {
+                    title,
+                    updated_at,
+                }));
         }
     }
 
@@ -362,11 +393,16 @@ impl CollabHub {
                 let mut inner = room.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.roles = new_roles;
                 inner.public_token = new_public;
-                // Signal clients to re-verify access
-                let _ = room.tx.send(ServerMessage::AccessChanged { editable: true });
+                let _ = room
+                    .tx
+                    .send(RoomBroadcast::Control(ControlMessage::AccessChanged {
+                        editable: true,
+                    }));
             }
             None => {
-                let _ = room.tx.send(ServerMessage::Revoked);
+                let _ = room
+                    .tx
+                    .send(RoomBroadcast::Control(ControlMessage::Revoked));
                 self.rooms
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -376,15 +412,15 @@ impl CollabHub {
     }
 
     pub fn notify_revoked(&self, document_id: &str) {
-        if let Some(room) = self.rooms.lock().unwrap_or_else(|e| e.into_inner()).remove(document_id) {
-            let _ = room.tx.send(ServerMessage::Revoked);
-        }
-    }
-
-    pub fn restore_blocks(&self, db: &Db, document_id: &str, blocks: Vec<Block>) {
-        if let Some(room) = self.get_or_open(db, document_id) {
-            room.apply_client_blocks("server-restore", blocks, "fr");
-            room.flush(db);
+        if let Some(room) = self
+            .rooms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(document_id)
+        {
+            let _ = room
+                .tx
+                .send(RoomBroadcast::Control(ControlMessage::Revoked));
         }
     }
 
@@ -397,8 +433,7 @@ impl CollabHub {
                 match rooms.get(&document_id) {
                     Some(room) if room.peer_count() == 0 => {
                         room.flush(&db);
-                        let is_empty = room.is_empty();
-                        Some(is_empty)
+                        Some(room.is_empty())
                     }
                     _ => None,
                 }
@@ -417,7 +452,6 @@ impl CollabHub {
         });
     }
 
-    /// Spawns a background flusher that persists dirty rooms every ~1 second.
     pub fn spawn_flusher(&self, db: Db) {
         let hub = self.clone();
         tokio::spawn(async move {

@@ -7,7 +7,7 @@ pub mod documents {
             router::{
                 content::websocket::{Message, WebSocketUpgrade},
                 error::{forbidden, not_found, unauthorized},
-                module_param, query_params,
+                module_param,
                 response::Response,
                 route,
             },
@@ -16,7 +16,7 @@ pub mod documents {
 
         use crate::{
             auth::{current_user, db, hub},
-            collab::{ClientMessage, ServerMessage},
+            collab::{ControlMessage, RoomBroadcast},
             domain::{
                 documents::get_document_role,
                 policy::{Action, can},
@@ -24,11 +24,6 @@ pub mod documents {
         };
 
         module_param!(pub id);
-
-        #[query_params]
-        struct WsQuery {
-            client_id: Option<String>,
-        }
 
         #[route(GET)]
         pub async fn ws_doc(cx: &Cx, upgrade: WebSocketUpgrade) -> Result<Response> {
@@ -46,18 +41,24 @@ pub mod documents {
             let Some(room) = hub_handle.get_or_open(&db_handle, &doc_id) else {
                 return Err(not_found().into());
             };
-            let client_id = query_params::<WsQuery>(cx)
-                .ok()
-                .and_then(|q| q.client_id.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let client_id = Uuid::new_v4().to_string();
             let loc = locale(cx).id().to_string();
 
             upgrade.on_upgrade(move |mut socket| async move {
                 let mut rx = room.subscribe();
-                let init = room.join(client_id.clone(), user.id.clone(), user.email.clone(), false);
-                if let Ok(json) = serde_json::to_string(&init)
+                let presence =
+                    room.join(client_id.clone(), user.id.clone(), user.email.clone(), false);
+
+                if let Ok(json) = serde_json::to_string(&presence)
                     && socket.send(Message::Text(json.into())).await.is_err()
+                {
+                    room.leave(&client_id);
+                    return;
+                }
+                if socket
+                    .send(Message::Binary(room.encode_sync_step1().into()))
+                    .await
+                    .is_err()
                 {
                     room.leave(&client_id);
                     return;
@@ -67,18 +68,17 @@ pub mod documents {
                     tokio::select! {
                         incoming = socket.recv() => {
                             match incoming {
-                                Some(Ok(Message::Text(txt))) => {
-                                    if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&txt) {
-                                        match client_msg {
-                                            ClientMessage::Update { blocks } => {
-                                                if room.can_write(&user.id, false) {
-                                                    room.apply_client_blocks(&client_id, blocks, &loc);
-                                                }
-                                            }
-                                            ClientMessage::Cursor { block_id } => {
-                                                room.update_cursor(&client_id, block_id);
-                                            }
-                                            ClientMessage::Ping => {}
+                                Some(Ok(Message::Binary(bytes))) => {
+                                    let replies = room.handle_yjs_binary(
+                                        &client_id,
+                                        &user.id,
+                                        false,
+                                        &loc,
+                                        &bytes,
+                                    );
+                                    for reply in replies {
+                                        if socket.send(Message::Binary(reply.into())).await.is_err() {
+                                            break;
                                         }
                                     }
                                 }
@@ -86,12 +86,26 @@ pub mod documents {
                                 _ => {}
                             }
                         }
-                        broadcast_msg = rx.recv() => {
-                            match broadcast_msg {
-                                Ok(ServerMessage::AccessChanged { .. }) => {
+                        bcast = rx.recv() => {
+                            match bcast {
+                                Ok(RoomBroadcast::YjsUpdate { sender_id, payload }) => {
+                                    if sender_id != client_id
+                                        && socket.send(Message::Binary(payload.into())).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(RoomBroadcast::Awareness { sender_id, payload }) => {
+                                    if sender_id != client_id
+                                        && socket.send(Message::Binary(payload.into())).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(RoomBroadcast::Control(ControlMessage::AccessChanged { .. })) => {
                                     match hub_handle.verify_access(&doc_id, Some(&user.id), None) {
                                         Some(editable) => {
-                                            let msg = ServerMessage::AccessChanged { editable };
+                                            let msg = ControlMessage::AccessChanged { editable };
                                             if let Ok(json) = serde_json::to_string(&msg)
                                                 && socket.send(Message::Text(json.into())).await.is_err()
                                             {
@@ -99,21 +113,21 @@ pub mod documents {
                                             }
                                         }
                                         None => {
-                                            if let Ok(json) = serde_json::to_string(&ServerMessage::Revoked) {
+                                            if let Ok(json) = serde_json::to_string(&ControlMessage::Revoked) {
                                                 let _ = socket.send(Message::Text(json.into())).await;
                                             }
                                             break;
                                         }
                                     }
                                 }
-                                Ok(msg) => {
-                                    let is_revoked = matches!(msg, ServerMessage::Revoked);
-                                    if let Ok(json) = serde_json::to_string(&msg)
+                                Ok(RoomBroadcast::Control(ctrl)) => {
+                                    let revoked = matches!(ctrl, ControlMessage::Revoked);
+                                    if let Ok(json) = serde_json::to_string(&ctrl)
                                         && socket.send(Message::Text(json.into())).await.is_err()
                                     {
                                         break;
                                     }
-                                    if is_revoked {
+                                    if revoked {
                                         break;
                                     }
                                 }
@@ -150,7 +164,7 @@ pub mod public {
 
         use crate::{
             auth::{db, hub},
-            collab::ServerMessage,
+            collab::{ControlMessage, RoomBroadcast},
             domain::sharing::get_public_document,
         };
 
@@ -172,14 +186,17 @@ pub mod public {
 
             upgrade.on_upgrade(move |mut socket| async move {
                 let mut rx = room.subscribe();
-                let init = room.join(
+                let _ = room.join(
                     client_id.clone(),
                     "public".to_string(),
                     "Reader".to_string(),
                     true,
                 );
-                if let Ok(json) = serde_json::to_string(&init)
-                    && socket.send(Message::Text(json.into())).await.is_err()
+
+                if socket
+                    .send(Message::Binary(room.encode_sync_step1().into()))
+                    .await
+                    .is_err()
                 {
                     room.leave(&client_id);
                     return;
@@ -189,32 +206,55 @@ pub mod public {
                     tokio::select! {
                         incoming = socket.recv() => {
                             match incoming {
+                                Some(Ok(Message::Binary(bytes))) => {
+                                    // Read-only: only SyncStep1 is answered; updates & awareness ignored.
+                                    let replies = room.handle_yjs_binary(
+                                        &client_id,
+                                        "public",
+                                        true,
+                                        "fr",
+                                        &bytes,
+                                    );
+                                    for reply in replies {
+                                        if socket.send(Message::Binary(reply.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
                                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                                 _ => {}
                             }
                         }
-                        broadcast_msg = rx.recv() => {
-                            match broadcast_msg {
-                                Ok(ServerMessage::Presence { .. }) => {}
-                                Ok(ServerMessage::AccessChanged { .. }) => {
+                        bcast = rx.recv() => {
+                            match bcast {
+                                Ok(RoomBroadcast::YjsUpdate { payload, .. }) => {
+                                    if socket.send(Message::Binary(payload.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(RoomBroadcast::Awareness { .. }) => {
+                                    // Never expose editors' cursors/identities on public links
+                                }
+                                Ok(RoomBroadcast::Control(ControlMessage::Presence { .. })) => {}
+                                Ok(RoomBroadcast::Control(ControlMessage::AccessChanged { .. })) => {
                                     if hub_handle
                                         .verify_access(&doc_id, None, Some(&tok))
                                         .is_none()
                                     {
-                                        if let Ok(json) = serde_json::to_string(&ServerMessage::Revoked) {
+                                        if let Ok(json) = serde_json::to_string(&ControlMessage::Revoked) {
                                             let _ = socket.send(Message::Text(json.into())).await;
                                         }
                                         break;
                                     }
                                 }
-                                Ok(msg) => {
-                                    let is_revoked = matches!(msg, ServerMessage::Revoked);
-                                    if let Ok(json) = serde_json::to_string(&msg)
+                                Ok(RoomBroadcast::Control(ctrl)) => {
+                                    let revoked = matches!(ctrl, ControlMessage::Revoked);
+                                    if let Ok(json) = serde_json::to_string(&ctrl)
                                         && socket.send(Message::Text(json.into())).await.is_err()
                                     {
                                         break;
                                     }
-                                    if is_revoked {
+                                    if revoked {
                                         break;
                                     }
                                 }

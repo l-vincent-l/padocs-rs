@@ -1,9 +1,14 @@
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update, updates::decoder::Decode};
+use yrs::{
+    Any, Doc, Out, ReadTxn, StateVector, Text, Transact, Update, Xml, XmlElementPrelim,
+    XmlElementRef, XmlFragment, XmlOut, XmlTextPrelim, XmlTextRef,
+    types::Attrs,
+    updates::decoder::Decode,
+};
 
-const TEXT_KEY: &str = "content";
+pub const FRAGMENT_NAME: &str = "document-store";
 const EXCERPT_LINES: usize = 3;
 const EXCERPT_MAX_CHARS: usize = 280;
 
@@ -50,61 +55,408 @@ pub fn default_blocks() -> Vec<Block> {
     vec![Block::paragraph("")]
 }
 
+/// Reads BlockNote's `XmlFragment("document-store")` (`blockGroup` -> `blockContainer` ->
+/// block element + nested children) into a flat list of structured `Block`s for FTS5,
+/// excerpts, and server-side exports (Markdown, Typst, DOCX, PDF).
 pub fn read_blocks(doc: &Doc) -> Vec<Block> {
-    let text = doc.get_or_insert_text(TEXT_KEY);
+    let fragment = doc.get_or_insert_xml_fragment(FRAGMENT_NAME);
     let txn = doc.transact();
-    let raw = text.get_string(&txn);
-    if raw.trim().is_empty() {
-        return default_blocks();
+    let mut out = Vec::new();
+
+    for child in fragment.children(&txn) {
+        if let XmlOut::Element(group) = child {
+            read_block_group(&txn, &group, &mut out);
+        }
     }
-    serde_json::from_str::<Vec<Block>>(&raw).unwrap_or_else(|_| vec![Block::paragraph(html_escape(&raw))])
+
+    if out.is_empty() {
+        default_blocks()
+    } else {
+        out
+    }
 }
 
-/// Applies a new block list to `doc` using a minimal diff on the Yrs Text CRDT,
-/// returning the compact Yrs v1 binary update (or None if unchanged).
+fn read_block_group<T: ReadTxn>(txn: &T, group: &XmlElementRef, out: &mut Vec<Block>) {
+    for child in group.children(txn) {
+        if let XmlOut::Element(container) = child {
+            read_block_container(txn, &container, out);
+        }
+    }
+}
+
+fn read_block_container<T: ReadTxn>(txn: &T, container: &XmlElementRef, out: &mut Vec<Block>) {
+    let container_id = get_attr_string(txn, container, "id")
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut children = container.children(txn);
+
+    if let Some(XmlOut::Element(block_el)) = children.next() {
+        let tag = block_el.tag().as_ref();
+        match tag {
+            "table" => {
+                // Flatten each table row into a readable paragraph line for search/export
+                for row_node in block_el.children(txn) {
+                    if let XmlOut::Element(row_el) = row_node {
+                        let mut cells = Vec::new();
+                        for cell_node in row_el.children(txn) {
+                            if let XmlOut::Element(cell_el) = cell_node {
+                                let mut cell_text = String::new();
+                                for p_node in cell_el.children(txn) {
+                                    if let XmlOut::Element(p_el) = p_node {
+                                        let inline = read_inline_html(txn, &p_el);
+                                        if !inline.is_empty() {
+                                            if !cell_text.is_empty() {
+                                                cell_text.push(' ');
+                                            }
+                                            cell_text.push_str(&inline);
+                                        }
+                                    }
+                                }
+                                cells.push(cell_text);
+                            }
+                        }
+                        if !cells.is_empty() {
+                            out.push(Block::paragraph(cells.join(" | ")));
+                        }
+                    }
+                }
+            }
+            "image" => {
+                let url = get_attr_string(txn, &block_el, "url").and_then(|u| sanitize_url(&u));
+                let caption = get_attr_string(txn, &block_el, "caption")
+                    .filter(|s| !s.trim().is_empty());
+                out.push(Block {
+                    id: container_id,
+                    kind: "image".to_string(),
+                    html: String::new(),
+                    checked: false,
+                    url,
+                    caption,
+                });
+            }
+            "divider" => {
+                out.push(Block {
+                    id: container_id,
+                    kind: "hr".to_string(),
+                    html: String::new(),
+                    checked: false,
+                    url: None,
+                    caption: None,
+                });
+            }
+            _ => {
+                let kind = match tag {
+                    "heading" => match get_attr_level(txn, &block_el) {
+                        1 => "h1",
+                        2 => "h2",
+                        _ => "h3",
+                    },
+                    "bulletListItem" => "bullet",
+                    "numberedListItem" => "numbered",
+                    "checkListItem" => "check",
+                    "quote" => "quote",
+                    "codeBlock" => "code",
+                    _ => "paragraph",
+                };
+                let checked = get_attr_bool(txn, &block_el, "checked");
+                let html = read_inline_html(txn, &block_el);
+                out.push(Block {
+                    id: container_id,
+                    kind: kind.to_string(),
+                    html,
+                    checked,
+                    url: None,
+                    caption: None,
+                });
+            }
+        }
+    }
+
+    // Recurse into any nested blockGroups
+    for nested in children {
+        if let XmlOut::Element(nested_group) = nested {
+            read_block_group(txn, &nested_group, out);
+        }
+    }
+}
+
+fn read_inline_html<T: ReadTxn>(txn: &T, el: &XmlElementRef) -> String {
+    let mut out = String::new();
+    for node in el.children(txn) {
+        match node {
+            XmlOut::Text(xml_text) => {
+                render_xml_text(txn, &xml_text, &mut out);
+            }
+            XmlOut::Element(child_el) => {
+                out.push_str(&read_inline_html(txn, &child_el));
+            }
+            XmlOut::Fragment(_) => {}
+        }
+    }
+    out
+}
+
+fn render_xml_text<T: ReadTxn>(txn: &T, text: &XmlTextRef, out: &mut String) {
+    for chunk in text.diff(txn, yrs::types::text::YChange::identity) {
+        if let Out::Any(Any::String(s)) = chunk.insert {
+            let escaped = html_escape(&s);
+            let attrs = chunk.attributes.as_deref();
+            let bold = has_attr(attrs, "bold");
+            let italic = has_attr(attrs, "italic");
+            let strike = has_attr(attrs, "strike");
+            let code = has_attr(attrs, "code");
+            let link_href = get_link_href(attrs);
+
+            if let Some(ref href) = link_href {
+                out.push_str("<a href=\"");
+                out.push_str(&html_escape(href));
+                out.push_str("\" rel=\"noopener noreferrer\">");
+            }
+            if code {
+                out.push_str("<code>");
+            }
+            if bold {
+                out.push_str("<strong>");
+            }
+            if italic {
+                out.push_str("<em>");
+            }
+            if strike {
+                out.push_str("<s>");
+            }
+            out.push_str(&escaped);
+            if strike {
+                out.push_str("</s>");
+            }
+            if italic {
+                out.push_str("</em>");
+            }
+            if bold {
+                out.push_str("</strong>");
+            }
+            if code {
+                out.push_str("</code>");
+            }
+            if link_href.is_some() {
+                out.push_str("</a>");
+            }
+        }
+    }
+}
+
+fn has_attr(attrs: Option<&Attrs>, name: &str) -> bool {
+    attrs.is_some_and(|map| map.keys().any(|k| k.as_ref() == name))
+}
+
+fn get_link_href(attrs: Option<&Attrs>) -> Option<String> {
+    let map = attrs?;
+    for (k, v) in map.iter() {
+        if k.as_ref() == "link" {
+            if let Any::Map(m) = v
+                && let Some(Any::String(href)) = m.get("href")
+            {
+                return sanitize_url(href);
+            }
+            if let Any::String(href) = v {
+                return sanitize_url(href);
+            }
+        }
+    }
+    None
+}
+
+fn get_attr_string<T: ReadTxn>(txn: &T, el: &XmlElementRef, key: &str) -> Option<String> {
+    for (k, v) in el.attributes(txn) {
+        if k == key {
+            return match v {
+                Out::Any(Any::String(s)) => Some(s.to_string()),
+                Out::Any(Any::BigInt(i)) => Some(i.to_string()),
+                Out::Any(Any::Number(n)) => Some(n.to_string()),
+                Out::Any(Any::Bool(b)) => Some(b.to_string()),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn get_attr_level<T: ReadTxn>(txn: &T, el: &XmlElementRef) -> i64 {
+    for (k, v) in el.attributes(txn) {
+        if k == "level" {
+            return match v {
+                Out::Any(Any::BigInt(i)) => i.clamp(1, 6),
+                Out::Any(Any::Number(n)) => (n as i64).clamp(1, 6),
+                Out::Any(Any::String(s)) => s.parse::<i64>().unwrap_or(1).clamp(1, 6),
+                _ => 1,
+            };
+        }
+    }
+    1
+}
+
+fn get_attr_bool<T: ReadTxn>(txn: &T, el: &XmlElementRef, key: &str) -> bool {
+    for (k, v) in el.attributes(txn) {
+        if k == key {
+            return match v {
+                Out::Any(Any::Bool(b)) => b,
+                Out::Any(Any::String(s)) => s.as_ref() == "true",
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+/// Writes `blocks` into a `yrs::Doc` using BlockNote's `XmlFragment("document-store")`
+/// schema (`blockGroup` -> `blockContainer` -> BlockNote block elements), returning the
+/// Yjs v1 binary update. Used for Markdown/HTML/txt/zip imports and tests.
 pub fn apply_blocks_to_doc(doc: &Doc, blocks: &[Block]) -> Option<Vec<u8>> {
     let sanitized: Vec<Block> = if blocks.is_empty() {
         default_blocks()
     } else {
         blocks.iter().map(sanitize_block).collect()
     };
-    let next_json = serde_json::to_string(&sanitized).ok()?;
-    let text = doc.get_or_insert_text(TEXT_KEY);
+
+    let fragment = doc.get_or_insert_xml_fragment(FRAGMENT_NAME);
     let mut txn = doc.transact_mut();
-    let current = text.get_string(&txn);
-    if current == next_json {
-        return None;
+    let existing_len = fragment.len(&txn);
+    if existing_len > 0 {
+        fragment.remove_range(&mut txn, 0, existing_len);
     }
 
-    let old_chars: Vec<char> = current.chars().collect();
-    let new_chars: Vec<char> = next_json.chars().collect();
+    let group = fragment.push_back(&mut txn, XmlElementPrelim::empty("blockGroup"));
+    for b in &sanitized {
+        let container = group.push_back(&mut txn, XmlElementPrelim::empty("blockContainer"));
+        container.insert_attribute(&mut txn, "id", b.id.clone());
+        container.insert_attribute(&mut txn, "backgroundColor", "default");
+        container.insert_attribute(&mut txn, "textColor", "default");
 
-    let mut prefix = 0;
-    let min_len = old_chars.len().min(new_chars.len());
-    while prefix < min_len && old_chars[prefix] == new_chars[prefix] {
-        prefix += 1;
-    }
+        let (tag, level_opt) = match b.kind.as_str() {
+            "h1" => ("heading", Some(1i64)),
+            "h2" => ("heading", Some(2i64)),
+            "h3" => ("heading", Some(3i64)),
+            "bullet" => ("bulletListItem", None),
+            "numbered" => ("numberedListItem", None),
+            "check" => ("checkListItem", None),
+            "quote" => ("quote", None),
+            "code" => ("codeBlock", None),
+            "hr" => ("divider", None),
+            "image" => ("image", None),
+            _ => ("paragraph", None),
+        };
 
-    let mut suffix = 0;
-    while suffix < (min_len - prefix)
-        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let delete_len = old_chars.len() - prefix - suffix;
-    if delete_len > 0 {
-        text.remove_range(&mut txn, prefix as u32, delete_len as u32);
-    }
-
-    let insert_slice = &new_chars[prefix..new_chars.len() - suffix];
-    if !insert_slice.is_empty() {
-        let inserted: String = insert_slice.iter().collect();
-        text.insert(&mut txn, prefix as u32, &inserted);
+        let block_el = container.push_back(&mut txn, XmlElementPrelim::empty(tag));
+        if let Some(level) = level_opt {
+            block_el.insert_attribute(&mut txn, "level", Any::BigInt(level));
+        }
+        if b.kind == "check" {
+            block_el.insert_attribute(&mut txn, "checked", Any::Bool(b.checked));
+        }
+        if b.kind == "image" {
+            if let Some(ref url) = b.url {
+                block_el.insert_attribute(&mut txn, "url", url.clone());
+            }
+            if let Some(ref cap) = b.caption {
+                block_el.insert_attribute(&mut txn, "caption", cap.clone());
+            }
+        } else if b.kind != "hr" {
+            let text_node = block_el.push_back(&mut txn, XmlTextPrelim::new(""));
+            insert_inline_html_into_xml_text(&mut txn, &text_node, &b.html);
+        }
     }
 
     let update = txn.encode_update_v1();
     if update.is_empty() { None } else { Some(update) }
+}
+
+fn insert_inline_html_into_xml_text(
+    txn: &mut yrs::TransactionMut<'_>,
+    text_node: &XmlTextRef,
+    html: &str,
+) {
+    // Parse lightweight inline tags (<strong>, <em>, <s>, <code>, <a href="...">) into Yjs text attributes
+    let mut bold = false;
+    let mut italic = false;
+    let mut strike = false;
+    let mut code = false;
+    let mut link: Option<String> = None;
+
+    let mut pos: u32 = 0;
+    let mut buf = String::new();
+
+    let flush = |txn: &mut yrs::TransactionMut<'_>,
+                 text_node: &XmlTextRef,
+                 pos: &mut u32,
+                 buf: &mut String,
+                 bold: bool,
+                 italic: bool,
+                 strike: bool,
+                 code: bool,
+                 link: &Option<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let plain = html_unescape(buf);
+        let char_len = plain.encode_utf16().count() as u32;
+        if bold || italic || strike || code || link.is_some() {
+            let mut attrs = Attrs::new();
+            if bold {
+                attrs.insert("bold".into(), Any::Bool(true));
+            }
+            if italic {
+                attrs.insert("italic".into(), Any::Bool(true));
+            }
+            if strike {
+                attrs.insert("strike".into(), Any::Bool(true));
+            }
+            if code {
+                attrs.insert("code".into(), Any::Bool(true));
+            }
+            if let Some(href) = link {
+                let mut m = std::collections::HashMap::new();
+                m.insert("href".to_string(), Any::String(href.clone().into()));
+                attrs.insert("link".into(), Any::Map(std::sync::Arc::new(m)));
+            }
+            text_node.insert_with_attributes(txn, *pos, &plain, attrs);
+        } else {
+            text_node.insert(txn, *pos, &plain);
+        }
+        *pos += char_len;
+        buf.clear();
+    };
+
+    let mut chars = html.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '<' {
+            buf.push(c);
+            continue;
+        }
+        flush(txn, text_node, &mut pos, &mut buf, bold, italic, strike, code, &link);
+        let mut tag = String::new();
+        for tc in chars.by_ref() {
+            if tc == '>' {
+                break;
+            }
+            tag.push(tc);
+        }
+        let lower = tag.trim().to_lowercase();
+        match lower.as_str() {
+            "strong" | "b" => bold = true,
+            "/strong" | "/b" => bold = false,
+            "em" | "i" => italic = true,
+            "/em" | "/i" => italic = false,
+            "s" | "del" => strike = true,
+            "/s" | "/del" => strike = false,
+            "code" => code = true,
+            "/code" => code = false,
+            "/a" => link = None,
+            "br" | "br/" => buf.push('\n'),
+            _ if lower.starts_with("a ") => {
+                link = extract_href(tag.trim()).and_then(|u| sanitize_url(&u));
+            }
+            _ => {}
+        }
+    }
+    flush(txn, text_node, &mut pos, &mut buf, bold, italic, strike, code, &link);
 }
 
 pub fn decode_doc_from_updates(snapshot: Option<&[u8]>, updates: &[Vec<u8>]) -> Doc {
@@ -157,7 +509,7 @@ pub fn blocks_is_empty(blocks: &[Block]) -> bool {
         if b.kind == "hr" {
             return false;
         }
-        strip_html(&b.html).trim().is_empty()
+        b.kind == "paragraph" && strip_html(&b.html).trim().is_empty()
     })
 }
 
@@ -213,8 +565,6 @@ fn sanitize_url(raw: &str) -> Option<String> {
     }
 }
 
-/// Conservative inline HTML sanitizer: keeps only safe formatting tags (`<b>`, `<strong>`,
-/// `<i>`, `<em>`, `<u>`, `<s>`, `<code>`, `<br>`, `<a href="...">`).
 pub fn sanitize_inline_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -256,14 +606,13 @@ pub fn sanitize_inline_html(input: &str) -> String {
             out.push('<');
             out.push_str(&lower);
             out.push('>');
-        } else if lower.starts_with("a ") {
-            if let Some(href) = extract_href(trimmed)
-                && let Some(safe) = sanitize_url(&href)
-            {
-                out.push_str("<a href=\"");
-                out.push_str(&html_escape(&safe));
-                out.push_str("\" rel=\"noopener noreferrer\">");
-            }
+        } else if lower.starts_with("a ")
+            && let Some(href) = extract_href(trimmed)
+            && let Some(safe) = sanitize_url(&href)
+        {
+            out.push_str("<a href=\"");
+            out.push_str(&html_escape(&safe));
+            out.push_str("\" rel=\"noopener noreferrer\">");
         }
     }
     out
@@ -315,7 +664,6 @@ pub fn html_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Converts Markdown text to structured Padocs blocks.
 pub fn markdown_to_blocks(md: &str) -> Vec<Block> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -364,23 +712,21 @@ pub fn markdown_to_blocks(md: &str) -> Vec<Block> {
                 }
             }
             Event::End(TagEnd::Paragraph) => {
-                if !in_ordered_list && current_kind.as_deref() != Some("bullet") && current_kind.as_deref() != Some("numbered") && current_kind.as_deref() != Some("check") {
+                if !in_ordered_list
+                    && current_kind.as_deref() != Some("bullet")
+                    && current_kind.as_deref() != Some("numbered")
+                    && current_kind.as_deref() != Some("check")
+                {
                     flush(&mut blocks, &mut current_kind, &mut current_html, &mut current_checked);
                 }
             }
-            Event::Start(Tag::BlockQuote(_)) => {
-                in_blockquote = true;
-            }
+            Event::Start(Tag::BlockQuote(_)) => in_blockquote = true,
             Event::End(TagEnd::BlockQuote(_)) => {
                 flush(&mut blocks, &mut current_kind, &mut current_html, &mut current_checked);
                 in_blockquote = false;
             }
-            Event::Start(Tag::List(start)) => {
-                in_ordered_list = start.is_some();
-            }
-            Event::End(TagEnd::List(_)) => {
-                in_ordered_list = false;
-            }
+            Event::Start(Tag::List(start)) => in_ordered_list = start.is_some(),
+            Event::End(TagEnd::List(_)) => in_ordered_list = false,
             Event::Start(Tag::Item) => {
                 flush(&mut blocks, &mut current_kind, &mut current_html, &mut current_checked);
                 current_kind = Some(if in_ordered_list { "numbered" } else { "bullet" }.to_string());
@@ -412,24 +758,27 @@ pub fn markdown_to_blocks(md: &str) -> Vec<Block> {
             Event::End(TagEnd::Strikethrough) => current_html.push_str("</s>"),
             Event::Start(Tag::Link { dest_url, .. }) => {
                 let safe = sanitize_url(&dest_url).unwrap_or_else(|| dest_url.to_string());
-                current_html.push_str(&format!("<a href=\"{}\" rel=\"noopener noreferrer\">", html_escape(&safe)));
+                current_html.push_str(&format!(
+                    "<a href=\"{}\" rel=\"noopener noreferrer\">",
+                    html_escape(&safe)
+                ));
             }
             Event::End(TagEnd::Link) => current_html.push_str("</a>"),
             Event::Start(Tag::Image { dest_url, .. }) => {
                 in_image = Some((dest_url.to_string(), String::new()));
             }
             Event::End(TagEnd::Image) => {
-                if let Some((url, alt)) = in_image.take() {
-                    if let Some(safe) = sanitize_url(&url) {
-                        blocks.push(Block {
-                            id: Uuid::new_v4().to_string(),
-                            kind: "image".to_string(),
-                            html: String::new(),
-                            checked: false,
-                            url: Some(safe),
-                            caption: if alt.is_empty() { None } else { Some(alt) },
-                        });
-                    }
+                if let Some((url, alt)) = in_image.take()
+                    && let Some(safe) = sanitize_url(&url)
+                {
+                    blocks.push(Block {
+                        id: Uuid::new_v4().to_string(),
+                        kind: "image".to_string(),
+                        html: String::new(),
+                        checked: false,
+                        url: Some(safe),
+                        caption: if alt.is_empty() { None } else { Some(alt) },
+                    });
                 }
             }
             Event::Text(t) => {
@@ -457,9 +806,7 @@ pub fn markdown_to_blocks(md: &str) -> Vec<Block> {
                     current_html.push(' ');
                 }
             }
-            Event::HardBreak => {
-                current_html.push_str("<br>");
-            }
+            Event::HardBreak => current_html.push_str("<br>"),
             Event::Rule => {
                 flush(&mut blocks, &mut current_kind, &mut current_html, &mut current_checked);
                 blocks.push(Block::new("hr", ""));

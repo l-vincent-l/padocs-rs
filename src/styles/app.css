@@ -130,6 +130,9 @@
   --color-mark-underline: rgba(194, 65, 21, 0.35);
   --color-selection-bg: #cde0ff;
   --color-selection-fg: #161614;
+  --color-comment-bg: color-mix(in srgb, #f5b400 22%, var(--color-base-100));
+  --color-comment-bg-selected: color-mix(in srgb, #f5b400 42%, var(--color-base-100));
+  --color-comment-underline: #c98a00;
   --app-shadow-sm: 0 2px 8px rgba(22, 22, 20, 0.08);
   --app-shadow-sheet: 0 1px 2px rgba(22, 22, 20, 0.06), 0 12px 32px rgba(22, 22, 20, 0.055);
   --app-shadow-pop: 0 10px 30px rgba(22, 22, 20, 0.12), 0 1px 2px rgba(22, 22, 20, 0.08);
@@ -168,6 +171,10 @@
   --color-mark-underline: rgba(239, 99, 50, 0.55);
   --color-selection-bg: #1e4273;
   --color-selection-fg: #f0f0eb;
+  --color-comment-bg: color-mix(in srgb, #f5b400 70%, #f0f0eb);
+  --color-comment-bg-selected: #f5b400;
+  --color-comment-fg: #161614;
+  --color-comment-underline: #c98a00;
   --app-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.45);
   --app-shadow-sheet: 0 2px 6px rgba(0, 0, 0, 0.42), 0 14px 36px rgba(0, 0, 0, 0.34);
   --app-shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.55);
@@ -442,220 +449,6 @@
   }
 }
 
-/* Vanilla Rich-Text Block Editor Typography */
-.padocs-editor {
-  font-family: var(--font-reading);
-  color: var(--color-document);
-  font-size: 16px;
-  line-height: 1.65;
-  outline: none;
-}
-
-.padocs-block {
-  position: relative;
-  margin: 0.25rem 0;
-  padding: 0.15rem 0;
-  border-radius: 2px;
-}
-
-.padocs-block-content {
-  outline: none;
-  min-height: 1.65em;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.padocs-block-content:empty::before {
-  content: attr(data-placeholder);
-  color: color-mix(in srgb, var(--color-base-content) 38%, transparent);
-  pointer-events: none;
-}
-
-.padocs-block[data-type="h1"] .padocs-block-content {
-  font-size: 1.65rem;
-  font-weight: 600;
-  line-height: 1.28;
-  margin-top: 1.25rem;
-  margin-bottom: 0.25rem;
-  letter-spacing: -0.02em;
-}
-.padocs-block[data-type="h2"] .padocs-block-content {
-  font-size: 1.3rem;
-  font-weight: 600;
-  line-height: 1.32;
-  margin-top: 1rem;
-  margin-bottom: 0.2rem;
-}
-.padocs-block[data-type="h3"] .padocs-block-content {
-  font-size: 1.075rem;
-  font-weight: 600;
-  line-height: 1.38;
-  margin-top: 0.75rem;
-}
-.padocs-block[data-type="quote"] {
-  border-left: 3px solid var(--color-primary);
-  padding-left: 1rem;
-  color: color-mix(in srgb, var(--color-document) 82%, transparent);
-  font-style: italic;
-}
-.padocs-block[data-type="code"] {
-  background-color: var(--color-surface-subtle);
-  border: 1px solid var(--color-border);
-  border-radius: 3px;
-  padding: 0.75rem 0.9rem;
-  margin: 0.5rem 0;
-}
-.padocs-block[data-type="code"] .padocs-block-content {
-  font-family: var(--font-mono);
-  font-size: 0.875rem;
-  line-height: 1.55;
-  tab-size: 2;
-}
-.padocs-block[data-type="bullet"],
-.padocs-block[data-type="numbered"],
-.padocs-block[data-type="check"] {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.55rem;
-  padding-left: 0.35rem;
-}
-.padocs-block[data-type="bullet"] .padocs-marker {
-  user-select: none;
-  color: var(--color-primary);
-  font-weight: 600;
-  line-height: 1.65;
-}
-.padocs-block[data-type="numbered"] .padocs-marker {
-  user-select: none;
-  font-family: var(--font-mono);
-  font-size: 0.85em;
-  color: color-mix(in srgb, var(--color-document) 65%, transparent);
-  min-width: 1.4rem;
-  line-height: 1.85;
-}
-.padocs-block[data-type="check"] input[type="checkbox"] {
-  margin-top: 0.38rem;
-  width: 1rem;
-  height: 1rem;
-  accent-color: var(--color-primary);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.padocs-block[data-type="check"][data-checked="true"] .padocs-block-content {
-  text-decoration: line-through;
-  opacity: 0.58;
-}
-.padocs-block[data-type="hr"] {
-  padding: 0.65rem 0;
-}
-.padocs-block[data-type="hr"] hr {
-  border: none;
-  border-top: 1px solid var(--color-border-strong);
-}
-.padocs-block[data-type="image"] figure {
-  margin: 0.75rem 0;
-}
-.padocs-block[data-type="image"] img {
-  max-width: 100%;
-  border-radius: 3px;
-  border: 1px solid var(--color-border);
-}
-.padocs-block[data-type="image"] figcaption {
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  color: color-mix(in srgb, var(--color-document) 65%, transparent);
-  margin-top: 0.35rem;
-  outline: none;
-}
-
-.padocs-editor code {
-  font-family: var(--font-mono);
-  font-size: 0.88em;
-  background-color: var(--color-base-200);
-  padding: 0.1em 0.3em;
-  border-radius: 2px;
-}
-.padocs-editor a {
-  color: var(--color-primary);
-  text-decoration: underline;
-}
-
-/* Floating formatting toolbar & slash menu */
-.padocs-toolbar,
-.padocs-slash-menu {
-  position: fixed;
-  z-index: 60;
-  border: 1px solid var(--color-border-strong);
-  background-color: var(--color-base-100);
-  color: var(--color-base-content);
-  border-radius: 4px;
-  box-shadow: var(--app-shadow-pop);
-}
-.padocs-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-}
-.padocs-toolbar button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 28px;
-  height: 28px;
-  padding: 0 6px;
-  border-radius: 3px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  cursor: pointer;
-}
-.padocs-toolbar button:hover {
-  background-color: var(--color-base-200);
-}
-.padocs-slash-menu {
-  width: 220px;
-  padding: 4px;
-  max-height: 280px;
-  overflow-y: auto;
-}
-.padocs-slash-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 3px;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-}
-.padocs-slash-item:hover,
-.padocs-slash-item[data-active="true"] {
-  background-color: var(--color-accent);
-}
-.padocs-slash-item kbd {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  opacity: 0.65;
-}
-
-/* Remote cursor tag */
-.padocs-remote-cursor {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 5px;
-  border-radius: 2px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 500;
-  color: #fff;
-  pointer-events: none;
-  position: absolute;
-  right: 0;
-  top: -0.9rem;
-}
-
 /* Print styles: print only the document sheet */
 @media print {
   header,
@@ -667,9 +460,7 @@
   #add-tag,
   #viewers,
   #public-badge,
-  [data-sync-status],
-  .padocs-toolbar,
-  .padocs-slash-menu {
+  [data-sync-status] {
     display: none !important;
   }
 
@@ -684,6 +475,13 @@
     border: none !important;
     box-shadow: none !important;
     background: #fff !important;
+  }
+
+  .document-header,
+  .bn-root .bn-editor {
+    max-width: none !important;
+    margin: 0 !important;
+    padding-inline: 0 !important;
   }
 
   :root,

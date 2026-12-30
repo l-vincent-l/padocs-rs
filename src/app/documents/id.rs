@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use topcoat::{
     Result,
@@ -16,9 +17,10 @@ use topcoat::{
 };
 
 use crate::{
+    app::{BLOCKNOTE_CSS, BLOCKNOTE_JS},
     auth::{current_user, db, hub, require_user},
     domain::{
-        documents, export, files, history,
+        accounts, documents, export, files, history,
         policy::{Action, Role},
         search::{self, SnippetSegment},
         sharing, tags, trash, tree,
@@ -78,7 +80,6 @@ pub async fn show(cx: &Cx) -> Result<impl View> {
         .unwrap_or_else(|| untitled.clone());
     let doc_id_for_share = doc.id.clone();
     let doc_id_for_history = doc.id.clone();
-    let doc_id_for_restore = doc.id.clone();
     let doc_id_for_tags = doc.id.clone();
     let sub_doc_action = format!("/documents/{}/sub-document", doc.id);
     let trash_action = format!("/documents/{}/trash", doc.id);
@@ -89,6 +90,8 @@ pub async fn show(cx: &Cx) -> Result<impl View> {
     let export_typ = format!("/documents/{}/export/typ", doc.id);
 
     Ok(view! {
+        <link rel="stylesheet" href=(BLOCKNOTE_CSS)>
+        <script type="module" src=(BLOCKNOTE_JS)></script>
         <div id="workspace" class="group/workspace flex min-h-dvh flex-col bg-(--color-chrome)">
             // Top bar
             <header
@@ -398,15 +401,9 @@ pub async fn show(cx: &Cx) -> Result<impl View> {
                             if can_edit {
                                 <button
                                     type="button"
-                                    @click=$(async |_e| {
-                                        let vid = preview_version_id.get();
-                                        if vid > 0i64 {
-                                            let ok = restore_version_proc(doc_id_for_restore, vid).await;
-                                            if ok {
-                                                preview_version_id.set(0i64);
-                                                raw!("window.dispatchEvent(new CustomEvent('padocs:leave-preview')); window.location.reload();");
-                                            }
-                                        }
+                                    @click=$(|_e| {
+                                        preview_version_id.set(0i64);
+                                        raw!("window.dispatchEvent(new CustomEvent('padocs:restore-preview'));");
                                     })
                                     class="pad-btn pad-btn-primary pad-btn-sm"
                                 >
@@ -444,17 +441,18 @@ pub async fn show(cx: &Cx) -> Result<impl View> {
                             </div>
                         </div>
 
-                        // Zero-framework collaborative block editor
+                        // BlockNoteJS collaborative editor (synced via native Yjs WebSocket)
                         <div
                             id=(format!("document-editor-{}", doc.id))
                             data-padocs-editor=""
                             data-document-id=(&doc.id)
                             data-user-id=(&user.id)
+                            data-user-name=(&user.email)
                             data-editable=(if can_edit { "true" } else { "false" })
                             data-placeholder=(&editor_placeholder)
-                            class="mx-auto w-full max-w-(--reading-width) flex-1 px-4 pt-4 pb-20 sm:px-[54px]"
+                            class="w-full flex-1 pt-2 pb-20"
                         >
-                            <div data-skeleton="" class="flex flex-col gap-3 py-4 animate-pulse">
+                            <div data-skeleton="" class="mx-auto flex w-full max-w-(--reading-width) flex-col gap-3 px-4 py-4 animate-pulse sm:px-[54px]">
                                 <div class="h-4 w-3/4 rounded-[2px] bg-base-300"></div>
                                 <div class="h-4 w-full rounded-[2px] bg-base-300"></div>
                                 <div class="h-4 w-5/6 rounded-[2px] bg-base-300"></div>
@@ -1203,25 +1201,7 @@ async fn history_drawer_shard(
     })
 }
 
-#[procedure]
-async fn restore_version_proc(cx: &Cx, doc_id: String, update_id: i64) -> Result<bool> {
-    let Some(user) = current_user(cx).await? else {
-        return Err(unauthorized().into());
-    };
-    let Some(doc) = documents::get_document(db(cx), &user.id, &doc_id)? else {
-        return Err(forbidden().into());
-    };
-    if !doc.role.can(Action::Write) {
-        return Err(forbidden().into());
-    }
-    if let Some((blocks, _)) = history::blocks_at_version(db(cx), &doc_id, update_id)? {
-        hub(cx).restore_blocks(db(cx), &doc_id, blocks);
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-// --- Document Sub-Routes (Rename, Sub-doc, Trash, Move, Files, Export, Version) ---
+// --- Document Sub-Routes (Rename, Sub-doc, Trash, Move, Files, Export, Version, Resolve Users) ---
 
 #[derive(Deserialize)]
 struct RenameBody {
@@ -1376,7 +1356,7 @@ path_param!(version_id: i64 else bad_request);
 
 #[derive(Serialize)]
 struct VersionPreviewResponse {
-    blocks: Vec<crate::domain::content::Block>,
+    state_b64: String,
     ended_at: String,
 }
 
@@ -1390,10 +1370,57 @@ pub async fn version_preview(cx: &Cx) -> Result<Json<VersionPreviewResponse>> {
     if documents::get_document(db(cx), &user.id, doc_id)?.is_none() {
         return Err(forbidden().into());
     }
-    let Some((blocks, ended_at)) = history::blocks_at_version(db(cx), doc_id, vid)? else {
+    let Some((state, ended_at)) = history::state_at_version(db(cx), doc_id, vid)? else {
         return Err(not_found().into());
     };
-    Ok(Json(VersionPreviewResponse { blocks, ended_at }))
+    Ok(Json(VersionPreviewResponse {
+        state_b64: BASE64.encode(state),
+        ended_at,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ResolveUsersBody {
+    ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ResolvedUser {
+    id: String,
+    username: String,
+    #[serde(rename = "avatarUrl")]
+    avatar_url: String,
+}
+
+#[derive(Serialize)]
+struct ResolveUsersResponse {
+    users: Vec<ResolvedUser>,
+}
+
+#[route(POST "./resolve-users")]
+pub async fn resolve_users(
+    cx: &Cx,
+    Json(body): Json<ResolveUsersBody>,
+) -> Result<Json<ResolveUsersResponse>> {
+    let Some(user) = current_user(cx).await? else {
+        return Err(unauthorized().into());
+    };
+    let doc_id = id(cx);
+    if documents::get_document(db(cx), &user.id, doc_id)?.is_none() {
+        return Err(forbidden().into());
+    }
+    let mut users = Vec::with_capacity(body.ids.len().min(50));
+    for uid in body.ids.into_iter().take(50) {
+        let username = accounts::get_user_by_id(db(cx), &uid)?
+            .map(|u| u.email)
+            .unwrap_or_else(|| "Member".to_string());
+        users.push(ResolvedUser {
+            id: uid,
+            username,
+            avatar_url: String::new(),
+        });
+    }
+    Ok(Json(ResolveUsersResponse { users }))
 }
 
 fn request_origin(cx: &Cx) -> String {

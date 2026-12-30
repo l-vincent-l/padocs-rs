@@ -39,7 +39,8 @@ use crate::{
 };
 
 const APP_JS: Asset = asset!("./assets/app.js");
-const EDITOR_JS: Asset = asset!("./assets/editor.js");
+pub const BLOCKNOTE_JS: Asset = asset!("./assets/blocknote.js");
+pub const BLOCKNOTE_CSS: Asset = asset!("./assets/blocknote.css");
 
 pub fn router(bundle: AssetBundle) -> RouterBuilder {
     module_router!()
@@ -72,7 +73,6 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 topcoat::runtime::script()
                 topcoat::dev::script()
                 <script defer="" src=(APP_JS)></script>
-                <script type="module" src=(EDITOR_JS)></script>
             </head>
             <body>
                 (slot)

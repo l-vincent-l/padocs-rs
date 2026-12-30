@@ -231,12 +231,13 @@ pub fn versions(db: &Db, document_id: &str) -> Result<Vec<VersionPoint>, rusqlit
     Ok(points)
 }
 
-/// Replays Yrs updates up to `update_id` inclusive and returns the blocks at that version.
-pub fn blocks_at_version(
+/// Replays Yrs updates up to `update_id` inclusive and returns the raw Yjs state binary
+/// (used by BlockNote's read-only historical version viewer).
+pub fn state_at_version(
     db: &Db,
     document_id: &str,
     update_id: i64,
-) -> Result<Option<(Vec<Block>, String)>, rusqlite::Error> {
+) -> Result<Option<(Vec<u8>, String)>, rusqlite::Error> {
     let conn = db.lock();
     let mut stmt = conn.prepare(
         "SELECT id, data, ended_at FROM document_updates
@@ -258,6 +259,20 @@ pub fn blocks_at_version(
     let ended_at = ended_at.clone();
     let updates: Vec<Vec<u8>> = rows.into_iter().map(|(_, d, _)| d).collect();
     let doc = decode_doc_from_updates(None, &updates);
+    Ok(Some((encode_full_state(&doc), ended_at)))
+}
+
+/// Replays Yrs updates up to `update_id` inclusive and returns the blocks at that version.
+#[allow(dead_code)]
+pub fn blocks_at_version(
+    db: &Db,
+    document_id: &str,
+    update_id: i64,
+) -> Result<Option<(Vec<Block>, String)>, rusqlite::Error> {
+    let Some((state, ended_at)) = state_at_version(db, document_id, update_id)? else {
+        return Ok(None);
+    };
+    let doc = decode_doc_from_updates(Some(&state), &[]);
     Ok(Some((read_blocks(&doc), ended_at)))
 }
 

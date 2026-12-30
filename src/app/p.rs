@@ -7,6 +7,7 @@ pub mod token {
     };
 
     use crate::{
+        app::{BLOCKNOTE_CSS, BLOCKNOTE_JS},
         auth::{current_user, db},
         domain::{documents::get_document, sharing::get_public_document},
         t,
@@ -30,6 +31,8 @@ pub mod token {
         let untitled = t!(untitled).resolve(cx).into_owned();
 
         Ok(view! {
+            <link rel="stylesheet" href=(BLOCKNOTE_CSS)>
+            <script type="module" src=(BLOCKNOTE_JS)></script>
             app_header(user: user.clone(), sign_in_link: true)
             if let Some(d) = doc {
                 <div class="doc-stage flex min-h-[calc(100dvh-3rem)] flex-col">
@@ -55,10 +58,11 @@ pub mod token {
                             data-document-id=(&d.id)
                             data-public-token=(&tok)
                             data-user-id="public"
+                            data-user-name="Reader"
                             data-editable="false"
-                            class="mx-auto w-full max-w-(--reading-width) flex-1 px-4 pb-16 sm:px-[54px]"
+                            class="w-full flex-1 pt-2 pb-16"
                         >
-                            <div data-skeleton="" class="flex flex-col gap-3 py-4 animate-pulse">
+                            <div data-skeleton="" class="mx-auto flex w-full max-w-(--reading-width) flex-col gap-3 px-4 py-4 animate-pulse sm:px-[54px]">
                                 <div class="h-4 w-3/4 rounded-[2px] bg-base-300"></div>
                                 <div class="h-4 w-full rounded-[2px] bg-base-300"></div>
                                 <div class="h-4 w-5/6 rounded-[2px] bg-base-300"></div>

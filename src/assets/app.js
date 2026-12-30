@@ -171,7 +171,9 @@
         e.preventDefault();
         clearTimeout(timer);
         save();
-        document.querySelector(".padocs-block-content")?.focus();
+        document
+          .querySelector("[data-padocs-editor]")
+          ?.dispatchEvent(new CustomEvent("padocs:edit-start"));
       }
     });
   };

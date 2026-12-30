@@ -1,0 +1,131 @@
+/* BlockNoteJS editor styles aligned with Atelier Braun & Atelier Prune themes */
+@import "@blocknote/mantine/style.css";
+
+.bn-root[data-color-scheme] {
+  --bn-text-color-primary: var(--color-document, var(--color-base-content));
+  --bn-background-color-editor: var(--color-base-100);
+  --bn-text-color-menu: var(--color-base-content);
+  --bn-background-color-menu: var(--color-base-100);
+  --bn-text-color-tooltip: var(--color-brand-fg);
+  --bn-background-color-tooltip: var(--color-brand-bg);
+  --bn-text-color-hovered: var(--color-base-content);
+  --bn-background-color-hovered: var(--color-base-200);
+  --bn-text-color-selected: var(--color-primary-content);
+  --bn-background-color-selected: var(--color-primary);
+  --bn-text-color-disabled: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+  --bn-background-color-disabled: var(--color-base-200);
+  --bn-text-color-muted: color-mix(in oklab, var(--color-base-content) 60%, transparent);
+  --bn-border-color: var(--color-border-strong, var(--color-base-300));
+  --bn-border-color-strong: var(--color-border-strong, var(--color-base-300));
+  --bn-side-menu-icon-color: color-mix(in oklab, var(--color-base-content) 40%, transparent);
+  --bn-suggestion-menu-icon-background: var(--color-base-200);
+  --bn-suggestion-menu-icon-color: var(--color-base-content);
+  --bn-badge-background: var(--color-base-200);
+  --bn-badge-color: var(--color-base-content);
+
+  --bn-font-family-default: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --bn-radius-small: 4px;
+  --bn-radius-medium: 4px;
+  --bn-radius-large: 4px;
+  --bn-shadow-default: var(--app-shadow-pop, 0 10px 30px rgba(22, 22, 20, 0.12));
+  --bn-shadow-subtle: var(--app-shadow-sm, 0 2px 8px rgba(22, 22, 20, 0.08));
+}
+
+.bn-root .bn-default-styles {
+  font-family: var(--font-reading);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1.72;
+}
+
+.bn-root .bn-default-styles :is(h1, h2, h3, h4, h5, h6, strong, b) {
+  font-weight: 600;
+}
+
+.bn-root .bn-default-styles a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
+}
+
+.bn-root:not(.bn-comment-editor) .bn-editor {
+  max-width: var(--reading-width);
+  margin-inline: auto;
+}
+
+@media (max-width: 639px) {
+  .bn-root:not(.bn-comment-editor) .bn-editor {
+    padding-inline: 1rem;
+  }
+}
+
+.bn-root .bn-default-styles .bn-block-content:not([data-content-type="heading"]):not([data-content-type="codeBlock"]) {
+  font-family: var(--font-reading);
+  font-size: 16.5px;
+  font-weight: 400;
+  line-height: 1.72;
+}
+
+.bn-root .bn-default-styles code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+
+.bn-root .bn-block-content[data-content-type="heading"] {
+  font-family: var(--font-reading);
+  letter-spacing: -0.015em;
+  --level: 1.6em;
+}
+.bn-root .bn-block-content[data-content-type="heading"][data-level="2"] { --level: 1.32em; }
+.bn-root .bn-block-content[data-content-type="heading"][data-level="3"] { --level: 1.12em; }
+
+.bn-root .bn-block-content[data-content-type="checkListItem"] > div:has(> input) {
+  height: 1lh;
+}
+.bn-root .bn-block-content[data-content-type="checkListItem"] > div > input {
+  width: 15px;
+  height: 1lh;
+  margin-left: 2px;
+  margin-right: 10px;
+  accent-color: var(--color-primary);
+}
+@media screen {
+  [data-theme="dark"] .bn-root .bn-block-content[data-content-type="checkListItem"] > div > input {
+    color-scheme: dark;
+  }
+}
+.bn-root .bn-block-content[data-content-type="checkListItem"][data-checked="true"] .bn-inline-content {
+  color: color-mix(in oklab, var(--color-document, var(--color-base-content)) 62%, transparent);
+  text-decoration-color: color-mix(in oklab, var(--color-document, var(--color-base-content)) 45%, transparent);
+}
+
+.bn-root .bn-add-file-button {
+  border: 1px dashed var(--color-border-strong);
+  border-radius: 3px;
+  background-color: var(--color-surface-subtle);
+  color: color-mix(in oklab, var(--color-base-content) 65%, transparent);
+}
+.bn-root .bn-add-file-button:hover {
+  border-color: var(--color-primary);
+  background-color: var(--color-base-200);
+  color: var(--color-base-content);
+}
+
+.bn-mantine .bn-thread {
+  box-sizing: border-box;
+  width: min(350px, calc(100vw - 2rem));
+  min-width: 0;
+  max-width: calc(100vw - 2rem);
+}
+
+.bn-root .bn-thread-mark:not([data-orphan="true"]) {
+  background-color: var(--color-comment-bg, rgba(245, 180, 0, 0.22));
+  color: var(--color-comment-fg, inherit);
+  border-bottom: 2px solid var(--color-comment-underline, #c98a00);
+  border-radius: 2px 2px 0 0;
+  cursor: pointer;
+}
+.bn-root [data-show-selection] {
+  background-color: var(--color-selection-bg, #cde0ff);
+  color: var(--color-selection-fg, inherit);
+}
