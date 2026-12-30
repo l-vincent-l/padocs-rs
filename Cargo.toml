@@ -1,0 +1,47 @@
+[package]
+name = "padocs-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Collaborative documents in Rust with Topcoat, Yrs, SQLite FTS5, and minimal zero-framework JS."
+
+[dependencies]
+topcoat = { version = "0.12.1", features = [
+    "anyhow",
+    "fs",
+    "jiff",
+    "l10n-datetime",
+    "l10n-fluent",
+    "mail",
+    "mail-smtp",
+    "multipart",
+    "tailwind",
+    "websocket",
+] }
+topcoat-asset = { version = "0.12.1", features = ["bundler"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+yrs = "0.24"
+argon2 = "0.5"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rand = "0.8"
+uuid = { version = "1", features = ["serde", "v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jiff = { version = "0.2", features = ["serde"] }
+rust-stemmers = "1.2"
+unicode-normalization = "0.1"
+sha2 = "0.10"
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+pulldown-cmark = "0.12"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+anyhow = "1"
+thiserror = "2"
+futures-util = "0.3"
+http = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+topcoat = { version = "0.12.1", default-features = false, features = ["tailwind"] }
