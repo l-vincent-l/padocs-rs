@@ -127,6 +127,39 @@ pub fn visible_tags(db: &Db, user_id: &str) -> Result<Vec<Tag>, rusqlite::Error>
     rows.collect()
 }
 
+#[cfg(test)]
+pub fn search_tags(db: &Db, user_id: &str, query: &str) -> Result<Vec<Tag>, rusqlite::Error> {
+    let needle = tag_key(query.trim());
+    let conn = db.lock();
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE readable(id) AS (
+             SELECT d.id FROM documents d
+             LEFT JOIN memberships m ON m.document_id = d.id AND m.user_id = ?1
+             WHERE d.deleted_at IS NULL AND (d.owner_id = ?1 OR m.user_id IS NOT NULL)
+             UNION
+             SELECT c.id FROM documents c
+             JOIN readable r ON c.parent_id = r.id
+             WHERE c.deleted_at IS NULL
+         )
+         SELECT DISTINCT t.id, t.label, t.key, t.color
+         FROM tags t
+         JOIN documents_tags dt ON dt.tag_id = t.id
+         JOIN readable r ON r.id = dt.document_id
+         WHERE instr(t.key, ?2) > 0
+         ORDER BY t.key ASC
+         LIMIT 8",
+    )?;
+    let rows = stmt.query_map(params![user_id, &needle], |r| {
+        Ok(Tag {
+            id: r.get(0)?,
+            label: r.get(1)?,
+            key: r.get(2)?,
+            color: r.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
 pub fn top_tags(db: &Db, user_id: &str, limit: usize) -> Result<Vec<Tag>, rusqlite::Error> {
     let conn = db.lock();
     let mut stmt = conn.prepare(

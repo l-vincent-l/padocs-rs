@@ -66,6 +66,10 @@ pub fn load_blocks(db: &Db, document_id: &str) -> Result<Option<Vec<Block>>, rus
 /// Folds tail updates into the document snapshot and thins older updates into
 /// minute / hour / day / week buckets (matching Padocs `Document.History`).
 pub fn compact(db: &Db, document_id: &str) -> Result<(), rusqlite::Error> {
+    compact_at(db, document_id, jiff::Timestamp::now().as_second())
+}
+
+pub fn compact_at(db: &Db, document_id: &str, now_secs: i64) -> Result<(), rusqlite::Error> {
     let (snapshot, snapshot_update_id, updates): (Option<Vec<u8>>, i64, Vec<(i64, Vec<u8>)>) = {
         let conn = db.lock();
         let Some((snap, after_id)) = conn
@@ -107,7 +111,7 @@ pub fn compact(db: &Db, document_id: &str) -> Result<(), rusqlite::Error> {
         }
     }
 
-    thin(db, document_id)
+    thin_at(db, document_id, now_secs)
 }
 
 fn bucket_for(ended_at_iso: &str, now_secs: i64) -> (i64, i64) {
@@ -128,8 +132,12 @@ fn bucket_for(ended_at_iso: &str, now_secs: i64) -> (i64, i64) {
     (size, ts.div_euclid(size))
 }
 
+#[allow(dead_code)]
 pub fn thin(db: &Db, document_id: &str) -> Result<(), rusqlite::Error> {
-    let now_secs = jiff::Timestamp::now().as_second();
+    thin_at(db, document_id, jiff::Timestamp::now().as_second())
+}
+
+pub fn thin_at(db: &Db, document_id: &str, now_secs: i64) -> Result<(), rusqlite::Error> {
     let rows: Vec<(i64, String, String)> = {
         let conn = db.lock();
         let mut stmt = conn.prepare(
@@ -197,7 +205,14 @@ pub fn thin(db: &Db, document_id: &str) -> Result<(), rusqlite::Error> {
 
 /// Returns history version points, newest first, grouped by time bucket.
 pub fn versions(db: &Db, document_id: &str) -> Result<Vec<VersionPoint>, rusqlite::Error> {
-    let now_secs = jiff::Timestamp::now().as_second();
+    versions_at(db, document_id, jiff::Timestamp::now().as_second())
+}
+
+pub fn versions_at(
+    db: &Db,
+    document_id: &str,
+    now_secs: i64,
+) -> Result<Vec<VersionPoint>, rusqlite::Error> {
     let conn = db.lock();
     let mut stmt = conn.prepare(
         "SELECT id, started_at, ended_at

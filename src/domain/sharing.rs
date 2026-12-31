@@ -299,6 +299,27 @@ pub fn disable_public_link(
     Ok(())
 }
 
+#[cfg(test)]
+pub fn public_link_token(
+    db: &Db,
+    user_id: &str,
+    document_id: &str,
+) -> Result<Option<String>, &'static str> {
+    let role = get_document_role(db, user_id, document_id).map_err(|_| "db")?;
+    if !can(role, Action::Share) {
+        return Err("forbidden");
+    }
+    let conn = db.lock();
+    conn.query_row(
+        "SELECT public_token FROM documents WHERE id = ?1 AND deleted_at IS NULL",
+        params![document_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|_| "db")
+    .map(|opt| opt.flatten())
+}
+
 pub fn get_public_document(
     db: &Db,
     token: &str,
@@ -308,7 +329,7 @@ pub fn get_public_document(
     }
     let conn = db.lock();
     conn.query_row(
-        "SELECT id, owner_id, parent_id, title, excerpt, position, public_token, deleted_at, inserted_at, updated_at
+        "SELECT id, owner_id, parent_id, title, excerpt, position, deleted_at, inserted_at, updated_at
          FROM documents
          WHERE public_token = ?1 AND deleted_at IS NULL",
         params![token],
@@ -320,10 +341,10 @@ pub fn get_public_document(
                 title: r.get(3)?,
                 excerpt: r.get(4)?,
                 position: r.get(5)?,
-                public_token: r.get(6)?,
-                deleted_at: r.get(7)?,
-                inserted_at: r.get(8)?,
-                updated_at: r.get(9)?,
+                public_token: None,
+                deleted_at: r.get(6)?,
+                inserted_at: r.get(7)?,
+                updated_at: r.get(8)?,
                 role: Role::Viewer,
                 has_children: false,
                 tags: Vec::new(),

@@ -1213,6 +1213,9 @@ pub async fn rename(cx: &Cx, Json(body): Json<RenameBody>) -> Result<StatusCode>
     let Some(user) = current_user(cx).await? else {
         return Err(unauthorized().into());
     };
+    if body.title.chars().count() > 500 {
+        return Ok(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let doc_id = id(cx).to_string();
     let Some(updated) = documents::rename_document(db(cx), &user.id, &doc_id, &body.title)? else {
         return Err(forbidden().into());
@@ -1344,6 +1347,10 @@ pub async fn export_doc(cx: &Cx) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert(http::header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    hdrs.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     if let Ok(cd) = HeaderValue::from_str(&format!(
         "attachment; filename=\"{base_name}.{ext}\""
     )) {
@@ -1411,9 +1418,14 @@ pub async fn resolve_users(
     }
     let mut users = Vec::with_capacity(body.ids.len().min(50));
     for uid in body.ids.into_iter().take(50) {
-        let username = accounts::get_user_by_id(db(cx), &uid)?
-            .map(|u| u.email)
-            .unwrap_or_else(|| "Member".to_string());
+        let has_access = documents::get_document_role(db(cx), &uid, doc_id)?.is_some();
+        let username = if has_access {
+            accounts::get_user_by_id(db(cx), &uid)?
+                .map(|u| u.email)
+                .unwrap_or_else(|| "Member".to_string())
+        } else {
+            "Member".to_string()
+        };
         users.push(ResolvedUser {
             id: uid,
             username,

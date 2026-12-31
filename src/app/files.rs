@@ -52,9 +52,12 @@ pub mod file_id {
     pub async fn show(cx: &Cx) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
         let fid = file_id(cx);
         let user_id = current_user(cx).await?.map(|u| u.id);
-        let Some((file, bytes)) = files::get_readable_file(db(cx), user_id.as_deref(), fid)?
-        else {
-            return Err(not_found().into());
+        let (file, bytes) = match files::lookup_readable_file(db(cx), user_id.as_deref(), fid)? {
+            files::FileLookup::Found(f, b) => (f, b),
+            files::FileLookup::MissingOnDisk => {
+                return Ok((StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new(), Vec::new()));
+            }
+            files::FileLookup::NotFound => return Err(not_found().into()),
         };
 
         let etag = format!("\"{}\"", file.id);
@@ -81,10 +84,40 @@ pub mod file_id {
         let if_none_match = headers(cx)
             .get(http::header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok());
-        if if_none_match.is_some_and(|v| v == "*" || v.contains(&etag)) {
+        if if_none_match.is_some_and(|v| etag_matches(v, &etag)) {
             return Ok((StatusCode::NOT_MODIFIED, resp_headers, Vec::new()));
         }
 
         Ok((StatusCode::OK, resp_headers, bytes))
+    }
+
+    fn etag_matches(header_val: &str, etag: &str) -> bool {
+        let trimmed = header_val.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        // Parse comma-separated quoted entity-tags without splitting inside quotes
+        let mut in_quotes = false;
+        let mut current = String::new();
+        let mut tags = Vec::new();
+        for ch in trimmed.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    current.push(ch);
+                }
+                ',' if !in_quotes => {
+                    tags.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            }
+        }
+        if !current.is_empty() {
+            tags.push(current);
+        }
+        tags.iter().any(|t| {
+            let t = t.trim();
+            t == etag || t.strip_prefix("W/") == Some(etag)
+        })
     }
 }

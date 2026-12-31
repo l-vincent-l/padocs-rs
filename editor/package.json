@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild blocknote.tsx --bundle --format=esm --minify --outfile=../src/assets/blocknote.js && esbuild blocknote.css --bundle --minify --outfile=../src/assets/blocknote.css"
+    "build": "esbuild blocknote.tsx --bundle --format=esm --minify --outfile=../src/assets/blocknote.js && esbuild blocknote.css --bundle --minify --outfile=../src/assets/blocknote.css",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@blocknote/core": "^0.59.0",

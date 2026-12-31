@@ -146,8 +146,9 @@ struct ParsedQuery {
 
 fn parse_query(raw: &str) -> Option<ParsedQuery> {
     let cleaned = raw.replace(['\'', '’'], " ");
-    let mut included: Vec<(Vec<String>, bool)> = Vec::new(); // (stems, is_plain_word)
+    let mut included: Vec<Vec<String>> = Vec::new();
     let mut excluded: Vec<Vec<String>> = Vec::new();
+    let mut last_prefix: Option<String> = None;
 
     let mut chars = cleaned.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -170,12 +171,13 @@ fn parse_query(raw: &str) -> Option<ParsedQuery> {
                 }
                 phrase.push(ch);
             }
+            last_prefix = None;
             let stems = analyze(&phrase);
             if !stems.is_empty() {
                 if neg {
                     excluded.push(stems);
                 } else {
-                    included.push((stems, false));
+                    included.push(stems);
                 }
             }
         } else {
@@ -188,15 +190,20 @@ fn parse_query(raw: &str) -> Option<ParsedQuery> {
                 chars.next();
             }
             let stems = analyze(&word);
+            let is_plain = !neg
+                && stems.len() == 1
+                && word.chars().all(|ch| ch.is_alphanumeric())
+                && stems[0].chars().count() >= PREFIX_MIN_LEN;
+            last_prefix = if is_plain {
+                Some(stems[0].clone())
+            } else {
+                None
+            };
             if !stems.is_empty() {
-                let is_plain = !neg
-                    && stems.len() == 1
-                    && word.chars().all(|ch| ch.is_alphanumeric())
-                    && stems[0].chars().count() >= PREFIX_MIN_LEN;
                 if neg {
                     excluded.push(stems);
                 } else {
-                    included.push((stems, is_plain));
+                    included.push(stems);
                 }
             }
         }
@@ -208,17 +215,16 @@ fn parse_query(raw: &str) -> Option<ParsedQuery> {
 
     let mut disjuncts = Vec::new();
     let mut terms = Vec::new();
-    let last_idx = included.len() - 1;
-    for (idx, (stems, is_plain)) in included.iter().enumerate() {
+    for stems in &included {
         let phrase = format!("\"{}\"", stems.join(" "));
         disjuncts.push(phrase);
         for s in stems {
             terms.push((s.clone(), false));
         }
-        if idx == last_idx && *is_plain {
-            disjuncts.push(format!("\"{}\"*", stems[0]));
-            terms.push((stems[0].clone(), true));
-        }
+    }
+    if let Some(stem) = last_prefix {
+        disjuncts.push(format!("\"{stem}\"*"));
+        terms.push((stem, true));
     }
 
     let mut fts_match = format!("({})", disjuncts.join(" OR "));
@@ -381,8 +387,8 @@ pub fn build_snippet(text: &str, terms: &[(String, bool)]) -> Vec<SnippetSegment
         .map(|(s, _)| s.as_str())
         .collect();
 
-    // Find first matching byte offset in text
-    let mut matches: Vec<(usize, usize)> = Vec::new();
+    // Find all matching (start, end, matched_stem) spans in text
+    let mut matches: Vec<(usize, usize, String)> = Vec::new();
     let mut word_start: Option<usize> = None;
     for (i, ch) in text.char_indices() {
         if ch.is_alphanumeric() {
@@ -391,15 +397,15 @@ pub fn build_snippet(text: &str, terms: &[(String, bool)]) -> Vec<SnippetSegment
             }
         } else if let Some(start) = word_start.take() {
             let word = &text[start..i];
-            if word_matches(&stemmer, word, &exact, &prefixes) {
-                matches.push((start, i));
+            if let Some(stem) = matched_word_stem(&stemmer, word, &exact, &prefixes) {
+                matches.push((start, i, stem));
             }
         }
     }
     if let Some(start) = word_start {
         let word = &text[start..];
-        if word_matches(&stemmer, word, &exact, &prefixes) {
-            matches.push((start, text.len()));
+        if let Some(stem) = matched_word_stem(&stemmer, word, &exact, &prefixes) {
+            matches.push((start, text.len(), stem));
         }
     }
 
@@ -407,8 +413,24 @@ pub fn build_snippet(text: &str, terms: &[(String, bool)]) -> Vec<SnippetSegment
         return Vec::new();
     }
 
-    let first_start = matches[0].0;
-    let window_start = floor_char_boundary(text, first_start.saturating_sub(50));
+    // Choose the 180-byte window holding the most distinct matched stems
+    let mut best_anchor = matches[0].0;
+    let mut best_distinct = 0usize;
+    for &(start, _, _) in &matches {
+        let win_end = start.saturating_add(180);
+        let mut distinct = HashSet::new();
+        for (s, _, st) in &matches {
+            if *s >= start && *s < win_end {
+                distinct.insert(st.as_str());
+            }
+        }
+        if distinct.len() > best_distinct {
+            best_distinct = distinct.len();
+            best_anchor = start;
+        }
+    }
+
+    let window_start = floor_char_boundary(text, best_anchor.saturating_sub(40));
     let window_end = ceil_char_boundary(text, (window_start + 200).min(text.len()));
 
     let mut segments = Vec::new();
@@ -417,7 +439,7 @@ pub fn build_snippet(text: &str, terms: &[(String, bool)]) -> Vec<SnippetSegment
     }
 
     let mut cursor = window_start;
-    for (s, e) in matches {
+    for (s, e, _) in matches {
         if e <= window_start {
             continue;
         }
@@ -443,18 +465,22 @@ pub fn build_snippet(text: &str, terms: &[(String, bool)]) -> Vec<SnippetSegment
     segments
 }
 
-fn word_matches(
+fn matched_word_stem(
     stemmer: &Stemmer,
     word: &str,
     exact: &HashSet<&str>,
     prefixes: &[&str],
-) -> bool {
+) -> Option<String> {
     if word.len() > MAX_WORD_BYTES {
-        return false;
+        return None;
     }
     let lower = word.to_lowercase();
     let stem = stem_word(stemmer, &lower);
-    exact.contains(stem.as_str()) || prefixes.iter().any(|p| stem.starts_with(p))
+    if exact.contains(stem.as_str()) || prefixes.iter().any(|p| stem.starts_with(p)) {
+        Some(stem)
+    } else {
+        None
+    }
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

@@ -16,7 +16,7 @@ const EXCERPT_MAX_CHARS: usize = 280;
 pub struct Block {
     pub id: String,
     #[serde(rename = "type")]
-    pub kind: String, // paragraph, h1, h2, h3, bullet, numbered, check, quote, code, hr, image
+    pub kind: String, // paragraph, h1..h6, bullet, numbered, check, quote, code, hr, image
     #[serde(default)]
     pub html: String,
     #[serde(default)]
@@ -25,6 +25,8 @@ pub struct Block {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl Block {
@@ -36,6 +38,7 @@ impl Block {
             checked: false,
             url: None,
             caption: None,
+            language: None,
         }
     }
 
@@ -47,6 +50,7 @@ impl Block {
             checked: false,
             url: None,
             caption: None,
+            language: None,
         }
     }
 }
@@ -131,6 +135,7 @@ fn read_block_container<T: ReadTxn>(txn: &T, container: &XmlElementRef, out: &mu
                     checked: false,
                     url,
                     caption,
+                    language: None,
                 });
             }
             "divider" => {
@@ -141,6 +146,7 @@ fn read_block_container<T: ReadTxn>(txn: &T, container: &XmlElementRef, out: &mu
                     checked: false,
                     url: None,
                     caption: None,
+                    language: None,
                 });
             }
             _ => {
@@ -148,7 +154,10 @@ fn read_block_container<T: ReadTxn>(txn: &T, container: &XmlElementRef, out: &mu
                     "heading" => match get_attr_level(txn, &block_el) {
                         1 => "h1",
                         2 => "h2",
-                        _ => "h3",
+                        3 => "h3",
+                        4 => "h4",
+                        5 => "h5",
+                        _ => "h6",
                     },
                     "bulletListItem" => "bullet",
                     "numberedListItem" => "numbered",
@@ -158,6 +167,11 @@ fn read_block_container<T: ReadTxn>(txn: &T, container: &XmlElementRef, out: &mu
                     _ => "paragraph",
                 };
                 let checked = get_attr_bool(txn, &block_el, "checked");
+                let language = if kind == "code" {
+                    get_attr_string(txn, &block_el, "language").filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
                 let html = read_inline_html(txn, &block_el);
                 out.push(Block {
                     id: container_id,
@@ -166,6 +180,7 @@ fn read_block_container<T: ReadTxn>(txn: &T, container: &XmlElementRef, out: &mu
                     checked,
                     url: None,
                     caption: None,
+                    language,
                 });
             }
         }
@@ -380,12 +395,10 @@ fn insert_inline_html_into_xml_text(
     let mut code = false;
     let mut link: Option<String> = None;
 
-    let mut pos: u32 = 0;
     let mut buf = String::new();
 
     let flush = |txn: &mut yrs::TransactionMut<'_>,
                  text_node: &XmlTextRef,
-                 pos: &mut u32,
                  buf: &mut String,
                  bold: bool,
                  italic: bool,
@@ -396,31 +409,26 @@ fn insert_inline_html_into_xml_text(
             return;
         }
         let plain = html_unescape(buf);
-        let char_len = plain.encode_utf16().count() as u32;
-        if bold || italic || strike || code || link.is_some() {
-            let mut attrs = Attrs::new();
-            if bold {
-                attrs.insert("bold".into(), Any::Bool(true));
-            }
-            if italic {
-                attrs.insert("italic".into(), Any::Bool(true));
-            }
-            if strike {
-                attrs.insert("strike".into(), Any::Bool(true));
-            }
-            if code {
-                attrs.insert("code".into(), Any::Bool(true));
-            }
-            if let Some(href) = link {
-                let mut m = std::collections::HashMap::new();
-                m.insert("href".to_string(), Any::String(href.clone().into()));
-                attrs.insert("link".into(), Any::Map(std::sync::Arc::new(m)));
-            }
-            text_node.insert_with_attributes(txn, *pos, &plain, attrs);
-        } else {
-            text_node.insert(txn, *pos, &plain);
+        let pos = text_node.len(txn);
+        let mut attrs = Attrs::new();
+        if bold {
+            attrs.insert("bold".into(), Any::Bool(true));
         }
-        *pos += char_len;
+        if italic {
+            attrs.insert("italic".into(), Any::Bool(true));
+        }
+        if strike {
+            attrs.insert("strike".into(), Any::Bool(true));
+        }
+        if code {
+            attrs.insert("code".into(), Any::Bool(true));
+        }
+        if let Some(href) = link {
+            let mut m = std::collections::HashMap::new();
+            m.insert("href".to_string(), Any::String(href.clone().into()));
+            attrs.insert("link".into(), Any::Map(std::sync::Arc::new(m)));
+        }
+        text_node.insert_with_attributes(txn, pos, &plain, attrs);
         buf.clear();
     };
 
@@ -430,7 +438,7 @@ fn insert_inline_html_into_xml_text(
             buf.push(c);
             continue;
         }
-        flush(txn, text_node, &mut pos, &mut buf, bold, italic, strike, code, &link);
+        flush(txn, text_node, &mut buf, bold, italic, strike, code, &link);
         let mut tag = String::new();
         for tc in chars.by_ref() {
             if tc == '>' {
@@ -456,7 +464,7 @@ fn insert_inline_html_into_xml_text(
             _ => {}
         }
     }
-    flush(txn, text_node, &mut pos, &mut buf, bold, italic, strike, code, &link);
+    flush(txn, text_node, &mut buf, bold, italic, strike, code, &link);
 }
 
 pub fn decode_doc_from_updates(snapshot: Option<&[u8]>, updates: &[Vec<u8>]) -> Doc {
@@ -533,8 +541,8 @@ pub fn blocks_to_excerpt(blocks: &[Block]) -> Option<String> {
 
 pub fn sanitize_block(b: &Block) -> Block {
     let valid_kind = match b.kind.as_str() {
-        "paragraph" | "h1" | "h2" | "h3" | "bullet" | "numbered" | "check" | "quote" | "code"
-        | "hr" | "image" => b.kind.clone(),
+        "paragraph" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "bullet" | "numbered"
+        | "check" | "quote" | "code" | "hr" | "image" => b.kind.clone(),
         _ => "paragraph".to_string(),
     };
     let id = if b.id.trim().is_empty() {
@@ -550,6 +558,7 @@ pub fn sanitize_block(b: &Block) -> Block {
         checked: b.checked,
         url,
         caption: b.caption.as_ref().map(|c| c.chars().take(500).collect()),
+        language: b.language.clone(),
     }
 }
 
@@ -778,6 +787,7 @@ pub fn markdown_to_blocks(md: &str) -> Vec<Block> {
                         checked: false,
                         url: Some(safe),
                         caption: if alt.is_empty() { None } else { Some(alt) },
+                        language: None,
                     });
                 }
             }

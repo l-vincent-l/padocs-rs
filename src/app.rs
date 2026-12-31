@@ -110,23 +110,33 @@ async fn update_locale(cx: &Cx, Form(form): Form<LocaleForm>) -> Result<SeeOther
             let _ = accounts::update_user_locale(db(cx), &user.id, &code);
         }
     }
-    let back = request::headers(cx)
+    let req_headers = request::headers(cx);
+    let host = req_headers
+        .get(http::header::HOST)
+        .and_then(|h| h.to_str().ok());
+    let back = req_headers
         .get(http::header::REFERER)
         .and_then(|h| h.to_str().ok())
-        .and_then(safe_local_referer)
+        .and_then(|r| safe_local_referer(r, host))
         .unwrap_or_else(|| "/documents".to_string());
     Ok(see_other(back))
 }
 
-fn safe_local_referer(raw: &str) -> Option<String> {
+fn safe_local_referer(raw: &str, expected_host: Option<&str>) -> Option<String> {
     if let Some(idx) = raw.find("://") {
         let rest = &raw[idx + 3..];
         let path_idx = rest.find('/')?;
+        let authority = &rest[..path_idx];
+        if let Some(host) = expected_host
+            && !authority.eq_ignore_ascii_case(host)
+        {
+            return None;
+        }
         let path = &rest[path_idx..];
-        if path.starts_with('/') && !path.starts_with("//") {
+        if path.starts_with('/') && !path.starts_with("//") && !path.contains('\\') {
             return Some(path.to_string());
         }
-    } else if raw.starts_with('/') && !raw.starts_with("//") {
+    } else if raw.starts_with('/') && !raw.starts_with("//") && !raw.contains('\\') {
         return Some(raw.to_string());
     }
     None

@@ -31,11 +31,62 @@ pub struct ImportResult {
     pub skipped_count: usize,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    Unsafe,
+    Unsupported,
+    TooMany,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedEntry {
+    pub path: String,
+    pub reason: SkipReason,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedDoc {
+    pub key: String,
+    pub title: String,
+    pub parent: Option<String>,
+    pub path: Option<String>,
+    pub format: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ArchivePlan {
+    pub documents: Vec<PlannedDoc>,
+    pub attachments: Vec<String>,
+    pub skipped: Vec<SkippedEntry>,
+}
+
+#[allow(dead_code)]
+pub fn parse_frontmatter_meta(raw: Option<&str>) -> (Option<String>, Vec<String>) {
+    let Some(raw) = raw else {
+        return (None, Vec::new());
+    };
+    let fm = parse_frontmatter_raw(raw);
+    (fm.title, fm.tags)
+}
+
 #[derive(Debug, Default)]
 struct FrontMatter {
     title: Option<String>,
     tags: Vec<String>,
     body: String,
+}
+
+fn parse_frontmatter_raw(raw: &str) -> FrontMatter {
+    let mut fm = parse_frontmatter(raw);
+    if fm.title.is_none() && fm.tags.is_empty() && !raw.trim_start().starts_with("---") {
+        // Also accept bare YAML-style frontmatter snippet (as tested by Archive.front_matter/1)
+        parse_yaml_subset(raw, &mut fm);
+    }
+    fm
 }
 
 /// Parses YAML frontmatter (`--- ... ---`) or Logseq top properties (`title:: ...`, `tags:: ...`).
@@ -55,11 +106,12 @@ fn parse_frontmatter(raw: &str) -> FrontMatter {
         }
     }
 
-    // Check Logseq properties at top of file
+    // Check Logseq properties at top of file (including `- title:: ...` inside first bullet block)
     let mut lines = trimmed.lines().peekable();
     let mut consumed = false;
     while let Some(&line) = lines.peek() {
-        if let Some((k, v)) = line.split_once("::") {
+        let stripped = line.trim_start().strip_prefix("- ").unwrap_or(line.trim_start());
+        if let Some((k, v)) = stripped.split_once("::") {
             let key = k.trim().to_lowercase();
             if key == "title" {
                 let val = v.trim().trim_matches('"').trim_matches('\'');
@@ -119,7 +171,26 @@ fn parse_yaml_subset(yaml: &str, fm: &mut FrontMatter) {
 }
 
 fn parse_tag_values(raw: &str) -> Vec<String> {
-    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let trimmed = raw.trim();
+    // Handle space-separated Logseq wiki-tags like `[[un]] [[deux]]` when no commas are present
+    if !trimmed.contains(',') && trimmed.contains("[[") && trimmed.contains("]]") {
+        let mut out = Vec::new();
+        let mut rest = trimmed;
+        while let Some(start) = rest.find("[[") {
+            let after = &rest[start + 2..];
+            if let Some(end) = after.find("]]") {
+                if let Some(lbl) = normalize_label(&after[..end]) {
+                    out.push(lbl);
+                }
+                rest = &after[end + 2..];
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+
+    let inner = trimmed.trim_start_matches('[').trim_end_matches(']');
     inner
         .split(',')
         .filter_map(|part| {
@@ -127,12 +198,298 @@ fn parse_tag_values(raw: &str) -> Vec<String> {
                 .trim()
                 .trim_matches('"')
                 .trim_matches('\'')
+                .trim_start_matches('#')
                 .trim_start_matches("[[")
                 .trim_end_matches("]]")
                 .trim_start_matches('#');
             normalize_label(cleaned)
         })
         .collect()
+}
+
+/// Plans how archive entries map to a tree of Padocs documents (matching `Padocs.Document.Archive.plan/3`).
+#[allow(dead_code)]
+pub fn plan_archive(paths: &[&str], archive_name: &str, max_documents: usize) -> ArchivePlan {
+    use std::collections::BTreeMap;
+
+    let mut attachments = Vec::new();
+    let mut skipped = Vec::new();
+    let mut doc_entries: Vec<(Vec<String>, String, String, String)> = Vec::new(); // (folder_segments, stem, original_path, format)
+
+    for &orig in paths {
+        let norm = orig.replace('\\', "/");
+        if norm.ends_with('/') {
+            continue;
+        }
+        if is_unsafe_path(&norm) {
+            skipped.push(SkippedEntry {
+                path: orig.to_string(),
+                reason: SkipReason::Unsafe,
+            });
+            continue;
+        }
+        if is_hidden_or_system(&norm) {
+            continue;
+        }
+
+        let ext = Path::new(&norm)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            attachments.push(orig.to_string());
+            continue;
+        }
+        let format = match ext.as_str() {
+            "md" | "markdown" | "txt" => "markdown",
+            "html" | "htm" => "html",
+            "docx" => "docx",
+            _ => {
+                skipped.push(SkippedEntry {
+                    path: orig.to_string(),
+                    reason: SkipReason::Unsupported,
+                });
+                continue;
+            }
+        };
+
+        let parts: Vec<String> = norm
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let Some((last, dirs)) = parts.split_last() else {
+            continue;
+        };
+        let stem = Path::new(last)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(last)
+            .to_string();
+        doc_entries.push((dirs.to_vec(), stem, orig.to_string(), format.to_string()));
+    }
+
+    if doc_entries.is_empty() {
+        return ArchivePlan {
+            documents: Vec::new(),
+            attachments,
+            skipped,
+        };
+    }
+
+    // Determine whether all document entries share a single top-level folder
+    let single_top: Option<String> = {
+        let first_dir = doc_entries[0].0.first().cloned();
+        if let Some(ref top) = first_dir
+            && doc_entries.iter().all(|(dirs, _, _, _)| dirs.first() == Some(top))
+        {
+            Some(top.clone())
+        } else {
+            None
+        }
+    };
+
+    let root_title = if let Some(ref top) = single_top {
+        clean_title_from_stem(top)
+    } else {
+        Path::new(archive_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(clean_title_from_stem)
+            .unwrap_or_else(|| "Archive".to_string())
+    };
+
+    // Build tree nodes keyed by normalized path (with Notion folder+file merging on identical key)
+    struct Node {
+        key: String,
+        title: String,
+        parent: Option<String>,
+        path: Option<String>,
+        format: Option<String>,
+    }
+
+    let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
+    let root_key = "__root__".to_string();
+    nodes.insert(
+        root_key.clone(),
+        Node {
+            key: root_key.clone(),
+            title: root_title,
+            parent: None,
+            path: None,
+            format: None,
+        },
+    );
+
+    for (dirs, stem, orig_path, format) in doc_entries {
+        let rel_dirs = if single_top.is_some() { &dirs[1..] } else { &dirs[..] };
+        let mut parent_key = root_key.clone();
+        let mut acc = String::new();
+        for d in rel_dirs {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(d);
+            if !nodes.contains_key(&acc) {
+                nodes.insert(
+                    acc.clone(),
+                    Node {
+                        key: acc.clone(),
+                        title: clean_title_from_stem(d),
+                        parent: Some(parent_key.clone()),
+                        path: None,
+                        format: None,
+                    },
+                );
+            }
+            parent_key = acc.clone();
+        }
+
+        let file_key = if acc.is_empty() {
+            stem.clone()
+        } else {
+            format!("{acc}/{stem}")
+        };
+        if let Some(existing) = nodes.get_mut(&file_key) {
+            // Merge Notion file + folder of same name into one document
+            existing.path = Some(orig_path);
+            existing.format = Some(format);
+        } else {
+            nodes.insert(
+                file_key.clone(),
+                Node {
+                    key: file_key,
+                    title: clean_title_from_stem(&stem),
+                    parent: Some(parent_key),
+                    path: Some(orig_path),
+                    format: Some(format),
+                },
+            );
+        }
+    }
+
+    // Traverse pre-order with siblings sorted case-insensitively by title
+    fn collect_order(
+        parent_key: &str,
+        nodes: &BTreeMap<String, Node>,
+        out: &mut Vec<PlannedDoc>,
+    ) {
+        let mut children: Vec<&Node> = nodes
+            .values()
+            .filter(|n| n.parent.as_deref() == Some(parent_key))
+            .collect();
+        children.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        for ch in children {
+            out.push(PlannedDoc {
+                key: ch.key.clone(),
+                title: ch.title.clone(),
+                parent: ch.parent.clone(),
+                path: ch.path.clone(),
+                format: ch.format.clone(),
+            });
+            collect_order(&ch.key, nodes, out);
+        }
+    }
+
+    let root = &nodes[&root_key];
+    let mut ordered = vec![PlannedDoc {
+        key: root.key.clone(),
+        title: root.title.clone(),
+        parent: None,
+        path: None,
+        format: None,
+    }];
+    collect_order(&root_key, &nodes, &mut ordered);
+
+    if ordered.len() > max_documents {
+        let overflow = ordered.split_off(max_documents);
+        for dropped in overflow {
+            skipped.push(SkippedEntry {
+                path: dropped.path.unwrap_or(dropped.key),
+                reason: SkipReason::TooMany,
+            });
+        }
+    }
+
+    ArchivePlan {
+        documents: ordered,
+        attachments,
+        skipped,
+    }
+}
+
+/// Imports a document directly from a raw Yjs binary state (matching `Document.import_document/5`).
+#[allow(dead_code)]
+pub fn import_yjs_document(
+    db: &Db,
+    user_id: &str,
+    title: &str,
+    state_bytes: &[u8],
+    parent_id: Option<&str>,
+    tags: &[&str],
+) -> Result<DocumentSummary, &'static str> {
+    use yrs::{Doc, Transact, Update, updates::decoder::Decode};
+
+    const MAX_YJS_BYTES: usize = 5_000_000;
+    const MAX_TITLE_CHARS: usize = 500;
+
+    if state_bytes.len() > MAX_YJS_BYTES {
+        return Err("content too large");
+    }
+
+    let doc = Doc::new();
+    let update = Update::decode_v1(state_bytes).map_err(|_| "unreadable content")?;
+    doc.transact_mut()
+        .apply_update(update)
+        .map_err(|_| "unreadable content")?;
+
+    if let Some(pid) = parent_id {
+        let role = crate::domain::documents::get_document_role(db, user_id, pid).map_err(|_| "db")?;
+        if !crate::domain::policy::can(role, crate::domain::policy::Action::Write) {
+            return Err("forbidden");
+        }
+    }
+
+    let truncated_title: String = title.chars().take(MAX_TITLE_CHARS).collect();
+    let created = create_document(db, user_id, Some(&truncated_title), parent_id).map_err(|_| "db")?;
+
+    let blocks = crate::domain::content::read_blocks(&doc);
+    let excerpt = blocks_to_excerpt(&blocks);
+    let plain = blocks_to_plain_text(&blocks);
+    let now = now_iso();
+    crate::domain::history::append_update(db, &created.id, state_bytes, &now, &now)
+        .map_err(|_| "db")?;
+    save_excerpt_and_auto_title(db, &created.id, excerpt.as_deref(), &plain, &now, "Untitled")
+        .map_err(|_| "db")?;
+
+    for tag in tags {
+        if let Some(clean) = normalize_label(tag) {
+            let _ = attach_tag_unchecked(db, &created.id, &clean);
+        }
+    }
+
+    crate::domain::documents::get_document(db, user_id, &created.id)
+        .map_err(|_| "db")?
+        .ok_or("db")
+}
+
+fn is_unsafe_path(path: &str) -> bool {
+    path.starts_with('/') || path.split('/').any(|seg| seg == "..")
+}
+
+fn is_hidden_or_system(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        seg.starts_with('.')
+            || seg == "__MACOSX"
+            || seg.eq_ignore_ascii_case("Thumbs.db")
+            || seg.eq_ignore_ascii_case("desktop.ini")
+    })
 }
 
 /// Drops Notion's trailing 32-hex ID suffix from filenames when present.

@@ -153,7 +153,8 @@ struct MagicLinkForm {
 
 #[route(POST "/magic-link")]
 async fn request_magic_link(cx: &Cx, Form(form): Form<MagicLinkForm>) -> Result<SeeOther> {
-    if let Ok(Some(user)) = accounts::get_user_by_email(db(cx), &form.email)
+    let loc = topcoat::l10n::locale(cx).id().to_string();
+    if let Ok(Some(user)) = accounts::get_or_register_magic_link_user(db(cx), &form.email, Some(&loc))
         && let Ok(token) = accounts::create_email_token(db(cx), &user.id, "magic_link", &user.email, 900)
     {
         let link = format!("/magic-link/{token}");

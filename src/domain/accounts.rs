@@ -69,6 +69,23 @@ pub fn is_valid_email(email: &str) -> bool {
         && email.len() <= 160
 }
 
+#[allow(dead_code)]
+pub fn confirmation_deadline(user: &User) -> Option<jiff::Timestamp> {
+    if user.confirmed_at.is_some() {
+        return None;
+    }
+    let inserted: jiff::Timestamp = user.inserted_at.parse().ok()?;
+    jiff::Timestamp::from_second(inserted.as_second() + 7 * 86_400).ok()
+}
+
+#[allow(dead_code)]
+pub fn confirmation_expired(user: &User, now: jiff::Timestamp) -> bool {
+    match confirmation_deadline(user) {
+        Some(deadline) => now >= deadline,
+        None => false,
+    }
+}
+
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
@@ -203,6 +220,33 @@ pub fn get_user_by_email(db: &Db, email: &str) -> Result<Option<User>, rusqlite:
         },
     )
     .optional()
+}
+
+/// Finds an existing account or registers a new unconfirmed passwordless account
+/// for a valid email address requesting a magic sign-in link.
+pub fn get_or_register_magic_link_user(
+    db: &Db,
+    email: &str,
+    locale: Option<&str>,
+) -> Result<Option<User>, rusqlite::Error> {
+    let email = normalize_email(email);
+    if !is_valid_email(&email) {
+        return Ok(None);
+    }
+    if let Some(existing) = get_user_by_email(db, &email)? {
+        return Ok(Some(existing));
+    }
+    let id = Uuid::new_v4().to_string();
+    let now = now_iso();
+    {
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO users (id, email, hashed_password, confirmed_at, locale, inserted_at)
+             VALUES (?1, ?2, NULL, NULL, ?3, ?4)",
+            params![&id, &email, locale, &now],
+        )?;
+    }
+    get_user_by_id(db, &id)
 }
 
 pub fn update_user_locale(db: &Db, user_id: &str, locale: &str) -> Result<(), rusqlite::Error> {

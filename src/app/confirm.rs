@@ -9,16 +9,24 @@ pub mod token {
         view::{View, view},
     };
 
-    use crate::{auth::db, domain::accounts, ui::app_header};
+    use crate::{
+        auth::{current_user, db, require_user},
+        domain::accounts,
+        ui::app_header,
+    };
 
     module_param!(pub token);
 
     #[page]
     pub async fn show(cx: &Cx) -> Result<impl View> {
+        let cur = require_user(cx).await?;
         let tok = token(cx);
         let Some(user) = accounts::peek_email_token(db(cx), tok, "confirm")? else {
             return Err(not_found().into());
         };
+        if cur.id != user.id {
+            return Err(not_found().into());
+        }
         let action = format!("/confirm/{tok}");
         Ok(view! {
             app_header(sign_in_link: true)
@@ -36,7 +44,16 @@ pub mod token {
 
     #[route(POST)]
     pub async fn consume(cx: &Cx) -> Result<SeeOther> {
+        let Some(cur) = current_user(cx).await? else {
+            return Ok(see_other("/sign-in"));
+        };
         let tok = token(cx);
+        let Some(target) = accounts::peek_email_token(db(cx), tok, "confirm")? else {
+            return Err(not_found().into());
+        };
+        if target.id != cur.id {
+            return Err(not_found().into());
+        }
         let _ = accounts::consume_email_token(db(cx), tok, "confirm")
             .map_err(|_| not_found())?;
         Ok(see_other("/documents"))

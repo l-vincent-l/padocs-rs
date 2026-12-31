@@ -59,6 +59,21 @@ pub fn to_markdown(title: Option<&str>, blocks: &[Block]) -> String {
                 out.push_str(&text);
                 out.push_str("\n\n");
             }
+            "h4" => {
+                out.push_str("#### ");
+                out.push_str(&text);
+                out.push_str("\n\n");
+            }
+            "h5" => {
+                out.push_str("##### ");
+                out.push_str(&text);
+                out.push_str("\n\n");
+            }
+            "h6" => {
+                out.push_str("###### ");
+                out.push_str(&text);
+                out.push_str("\n\n");
+            }
             "bullet" => {
                 out.push_str("- ");
                 out.push_str(&text);
@@ -78,17 +93,25 @@ pub fn to_markdown(title: Option<&str>, blocks: &[Block]) -> String {
                 out.push_str("\n\n");
             }
             "code" => {
-                out.push_str("```\n");
-                out.push_str(&strip_html(&b.html));
-                out.push_str("\n```\n\n");
+                let code = strip_html(&b.html);
+                let fence = code_fence(&code);
+                let lang: String = b
+                    .language
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !matches!(c, '\n' | '\r' | '`'))
+                    .collect();
+                out.push_str(&format!("{fence}{lang}\n{code}\n{fence}\n\n"));
             }
             "hr" => {
                 out.push_str("---\n\n");
             }
             "image" => {
                 if let Some(url) = &b.url {
-                    let alt = b.caption.as_deref().unwrap_or("");
-                    out.push_str(&format!("![{alt}]({url})\n\n"));
+                    let alt = escape_md_label(b.caption.as_deref().unwrap_or(""));
+                    let safe_url = encode_md_url(url);
+                    out.push_str(&format!("![{alt}]({safe_url})\n\n"));
                 }
             }
             _ => {
@@ -99,48 +122,93 @@ pub fn to_markdown(title: Option<&str>, blocks: &[Block]) -> String {
             }
         }
     }
-    out.trim_end().to_string() + "\n"
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
+pub fn typst_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn to_typst(title: Option<&str>, blocks: &[Block], lang: &str) -> String {
     let mut out = String::new();
     let lang_code = if lang.starts_with("en") { "en" } else { "fr" };
+    let title_clean = title.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = title_clean {
+        out.push_str(&format!("#set document(title: {})\n", typst_string(t)));
+    } else {
+        out.push_str("#set document(title: none)\n");
+    }
     out.push_str(&format!(
         "#set text(lang: \"{lang_code}\", size: 11pt)\n#set page(margin: 2cm)\n\n"
     ));
-    if let Some(t) = title
-        && !t.trim().is_empty()
-    {
-        out.push_str(&format!("= {}\n\n", typst_escape(t.trim())));
+    if let Some(t) = title_clean {
+        out.push_str(&format!(
+            "#text(size: 1.8em, weight: \"bold\", {})\n\n",
+            typst_string(t)
+        ));
     }
 
     for b in blocks {
-        let plain = typst_escape(&strip_html(&b.html));
+        let plain_raw = strip_html(&b.html);
+        let lit = format!("#{}", typst_string(&plain_raw));
         match b.kind.as_str() {
-            "h1" => out.push_str(&format!("= {plain}\n\n")),
-            "h2" => out.push_str(&format!("== {plain}\n\n")),
-            "h3" => out.push_str(&format!("=== {plain}\n\n")),
-            "bullet" => out.push_str(&format!("- {plain}\n")),
-            "numbered" => out.push_str(&format!("+ {plain}\n")),
+            "h1" => out.push_str(&format!("#heading(level: 1)[{lit}]\n\n")),
+            "h2" => out.push_str(&format!("#heading(level: 2)[{lit}]\n\n")),
+            "h3" => out.push_str(&format!("#heading(level: 3)[{lit}]\n\n")),
+            "h4" => out.push_str(&format!("#heading(level: 4)[{lit}]\n\n")),
+            "h5" => out.push_str(&format!("#heading(level: 5)[{lit}]\n\n")),
+            "h6" => out.push_str(&format!("#heading(level: 6)[{lit}]\n\n")),
+            "bullet" => out.push_str(&format!("- {lit}\n")),
+            "numbered" => out.push_str(&format!("+ {lit}\n")),
             "check" => {
-                let mark = if b.checked { "[x]" } else { "[ ]" };
-                out.push_str(&format!("- {mark} {plain}\n"));
+                let mark = if b.checked { "☑ " } else { "☐ " };
+                out.push_str(&format!("- #{}{lit}\n", typst_string(mark)));
             }
-            "quote" => out.push_str(&format!("#quote[{plain}]\n\n")),
+            "quote" => out.push_str(&format!("#quote(block: true)[{lit}]\n\n")),
             "code" => {
-                out.push_str("```\n");
-                out.push_str(&strip_html(&b.html));
-                out.push_str("\n```\n\n");
+                if let Some(ref lang) = b.language {
+                    out.push_str(&format!(
+                        "#raw(block: true, lang: {}, {})\n\n",
+                        typst_string(lang),
+                        typst_string(&plain_raw)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "#raw(block: true, {})\n\n",
+                        typst_string(&plain_raw)
+                    ));
+                }
             }
-            "hr" => out.push_str("#line(length: 100%)\n\n"),
+            "hr" => out.push_str("#line(length: 100%, stroke: 0.5pt + gray)\n\n"),
             "image" => {
-                if let Some(cap) = &b.caption {
-                    out.push_str(&format!("_Image: {}_\n\n", typst_escape(cap)));
+                if let Some(ref url) = b.url {
+                    let prefix = if lang_code == "en" { "Image: " } else { "Image : " };
+                    let cap = b.caption.as_deref().unwrap_or("");
+                    out.push_str(&format!(
+                        "#link({})[#{}]\n\n",
+                        typst_string(url),
+                        typst_string(&format!("{prefix}{cap}"))
+                    ));
                 }
             }
             _ => {
-                if !plain.trim().is_empty() {
-                    out.push_str(&plain);
+                if !plain_raw.trim().is_empty() {
+                    out.push_str(&lit);
                     out.push_str("\n\n");
                 }
             }
@@ -453,10 +521,44 @@ fn pdf_escape_winansi(s: &str) -> String {
     out
 }
 
-fn typst_escape(s: &str) -> String {
+fn code_fence(code: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in code.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+fn format_inline_code(raw: &str) -> String {
+    let normalized = raw.replace(['\r', '\n'], " ");
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in normalized.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let delim = "`".repeat(max_run + 1);
+    if normalized.starts_with('`') || normalized.ends_with('`') {
+        format!("{delim} {normalized} {delim}")
+    } else {
+        format!("{delim}{normalized}{delim}")
+    }
+}
+
+fn escape_md_label(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        if matches!(ch, '#' | '*' | '_' | '`' | '<' | '>' | '@' | '$' | '\\' | '[' | ']') {
+        if matches!(ch, '[' | ']' | '`') {
             out.push('\\');
         }
         out.push(ch);
@@ -464,23 +566,104 @@ fn typst_escape(s: &str) -> String {
     out
 }
 
+fn encode_md_url(url: &str) -> String {
+    url.replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29")
+}
+
 fn inline_html_to_markdown(html: &str) -> String {
-    let s = html
-        .replace("<strong>", "**")
-        .replace("</strong>", "**")
-        .replace("<b>", "**")
-        .replace("</b>", "**")
-        .replace("<em>", "*")
-        .replace("</em>", "*")
-        .replace("<i>", "*")
-        .replace("</i>", "*")
-        .replace("<s>", "~~")
-        .replace("</s>", "~~")
-        .replace("<del>", "~~")
-        .replace("</del>", "~~")
-        .replace("<code>", "`")
-        .replace("</code>", "`")
-        .replace("<br>", "  \n")
-        .replace("<br/>", "  \n");
-    strip_html(&s)
+    use crate::domain::content::html_unescape;
+
+    let mut out = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    let mut in_code = false;
+    let mut code_buf = String::new();
+    let mut in_link: Option<(String, String, bool)> = None; // (href, label, has_code)
+
+    while let Some(c) = chars.next() {
+        if c != '<' {
+            if in_code {
+                code_buf.push(c);
+            } else if let Some((_, ref mut label, _)) = in_link {
+                label.push(c);
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
+        let mut tag = String::new();
+        for tc in chars.by_ref() {
+            if tc == '>' {
+                break;
+            }
+            tag.push(tc);
+        }
+        let trimmed = tag.trim();
+        let lower = trimmed.to_lowercase();
+        match lower.as_str() {
+            "strong" | "b" | "/strong" | "/b" => {
+                if let Some((_, ref mut label, _)) = in_link {
+                    label.push_str("**");
+                } else {
+                    out.push_str("**");
+                }
+            }
+            "em" | "i" | "/em" | "/i" => {
+                if let Some((_, ref mut label, _)) = in_link {
+                    label.push('_');
+                } else {
+                    out.push('_');
+                }
+            }
+            "s" | "del" | "/s" | "/del" => {
+                if let Some((_, ref mut label, _)) = in_link {
+                    label.push_str("~~");
+                } else {
+                    out.push_str("~~");
+                }
+            }
+            "code" => {
+                in_code = true;
+                code_buf.clear();
+            }
+            "/code" => {
+                in_code = false;
+                let formatted = format_inline_code(&html_unescape(&code_buf));
+                code_buf.clear();
+                if let Some((_, ref mut label, ref mut has_code)) = in_link {
+                    label.push_str(&formatted);
+                    *has_code = true;
+                } else {
+                    out.push_str(&formatted);
+                }
+            }
+            "br" | "br/" => out.push_str("  \n"),
+            "/a" => {
+                if let Some((href, label, has_code)) = in_link.take() {
+                    let rendered_label = if has_code {
+                        label
+                    } else {
+                        escape_md_label(&html_unescape(&label))
+                    };
+                    out.push_str(&format!("[{rendered_label}]({})", encode_md_url(&href)));
+                }
+            }
+            _ if lower.starts_with("a ") => {
+                if let Some(idx) = lower.find("href=") {
+                    let rest = &trimmed[idx + 5..];
+                    let href = if let Some(s) = rest.strip_prefix('"') {
+                        s.split('"').next().unwrap_or("")
+                    } else if let Some(s) = rest.strip_prefix('\'') {
+                        s.split('\'').next().unwrap_or("")
+                    } else {
+                        rest.split_whitespace().next().unwrap_or("")
+                    };
+                    in_link = Some((html_unescape(href), String::new(), false));
+                }
+            }
+            _ => {}
+        }
+    }
+    html_unescape(&out)
 }

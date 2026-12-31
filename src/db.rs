@@ -107,6 +107,7 @@ impl Db {
                 public_token TEXT UNIQUE,
                 deleted_at TEXT,
                 deleted_by_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+                files_checked_at TEXT,
                 inserted_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -198,6 +199,7 @@ impl Db {
             );
             ",
         )?;
+        let _ = conn.execute("ALTER TABLE documents ADD COLUMN files_checked_at TEXT", []);
         Ok(())
     }
 }
